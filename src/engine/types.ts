@@ -1,6 +1,5 @@
 export const MAX_FILE_SIZE_BYTES = 300 * 1024 * 1024; // 300MB
 export const DEFAULT_RENDER_DPI = 150;
-export const HIGH_RES_RENDER_DPI = 300;
 export const DEFAULT_MAX_TOTAL_PIXELS = 16_000_000; // 約 4000 x 4000px（WASM メモリ保護上限）
 
 export type SourceFileFormat = 'pdf' | 'ai-pdf-compatible';
@@ -13,7 +12,9 @@ export type PreflightErrorCode =
   | 'UNSUPPORTED_FORMAT'
   | 'ENCRYPTED_PDF'
   | 'CORRUPTED_PDF'
-  | 'INVALID_PAGE_INDEX';
+  | 'INVALID_PAGE_INDEX'
+  | 'NO_DOCUMENT_LOADED'
+  | 'WORKER_ERROR';
 
 export class PreflightError extends Error {
   readonly code: PreflightErrorCode;
@@ -73,7 +74,6 @@ export interface DocumentInspectionResult {
   sourceFormat: SourceFileFormat;
   pdfVersion: string | null;
   creator: string | null;
-  producer: string | null;
   pageCount: number;
   pages: PageGeometry[];
 }

@@ -50,6 +50,7 @@ export function App() {
       setActivePageIndex(0);
       setRenderedPage(rendered);
     } catch (err) {
+      await client.clearDocument().catch(() => {});
       setDocumentResult(null);
       setRenderedPage(null);
       setActivePageIndex(0);
@@ -58,7 +59,7 @@ export function App() {
       } else {
         setError(
           new PreflightError(
-            'CORRUPTED_PDF',
+            'WORKER_ERROR',
             'ファイルの読み込み中に予期しないエラーが発生しました。',
             'ファイル形式とサイズをご確認のうえ、もう一度お試しください。',
           ),

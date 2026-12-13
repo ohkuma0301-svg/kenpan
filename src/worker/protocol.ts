@@ -13,13 +13,11 @@ export type WorkerRequest =
       buffer: ArrayBuffer;
       declaredSizeBytes: number;
       pageIndex: number;
-      targetDpi?: number;
     }
   | {
       id: number;
       type: 'render-page';
       pageIndex: number;
-      targetDpi?: number;
     }
   | {
       id: number;
@@ -50,7 +48,7 @@ export type WorkerResponse =
   | {
       id: number;
       type: 'error';
-      code: PreflightErrorCode | 'UNKNOWN_ERROR';
+      code: PreflightErrorCode;
       message: string;
       recommendation: string;
     };

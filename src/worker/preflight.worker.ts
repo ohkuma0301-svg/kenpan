@@ -28,7 +28,7 @@ function serializeError(id: number, err: unknown): WorkerResponse {
   return {
     id,
     type: 'error',
-    code: 'UNKNOWN_ERROR',
+    code: 'WORKER_ERROR',
     message: `予期しないエラーが発生しました: ${detail}`,
     recommendation: 'ページを再読み込みするか、ファイルサイズ・形式を確認して再度お試しください。',
   };
@@ -70,7 +70,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       });
 
       const rendered = await renderDocumentPage(bytes, req.pageIndex, {
-        targetDpi: req.targetDpi ?? DEFAULT_RENDER_DPI,
+        targetDpi: DEFAULT_RENDER_DPI,
       });
 
       postResponse(
@@ -88,7 +88,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'render-page') {
       if (!cachedBytes) {
         throw new PreflightError(
-          'FILE_EMPTY',
+          'NO_DOCUMENT_LOADED',
           '現在読み込まれているドキュメントがありません。',
           'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
         );
@@ -105,7 +105,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       });
 
       const rendered = await renderDocumentPage(cachedBytes, req.pageIndex, {
-        targetDpi: req.targetDpi ?? DEFAULT_RENDER_DPI,
+        targetDpi: DEFAULT_RENDER_DPI,
       });
 
       postResponse(

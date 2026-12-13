@@ -24,13 +24,11 @@ function hasPdfHeader(bytes: Uint8Array): boolean {
 }
 
 /**
- * アップロードされた入力のファイルサイズ・拡張子・マジックバイトを検証し、
- * 対応フォーマット種別を返す。非対応時は原因と対処法を持つ PreflightError を投げる。
+ * ファイルサイズ（0 バイトおよび 300MB 上限）を検証する。
+ * メインスレッド側での事前拒否とエンジン側での検証の両方から共有利用する。
  */
-export function validateInspectionInput(input: InspectionInput): SourceFileFormat {
-  const fileSize = input.declaredSizeBytes ?? input.bytes.byteLength;
-
-  if (fileSize <= 0 || input.bytes.byteLength === 0) {
+export function validateFileSize(fileSize: number, actualByteLength?: number): void {
+  if (fileSize <= 0 || (actualByteLength !== undefined && actualByteLength === 0)) {
     throw new PreflightError(
       'FILE_EMPTY',
       'ファイルが空（0 バイト）のため読み込めません。',
@@ -46,6 +44,15 @@ export function validateInspectionInput(input: InspectionInput): SourceFileForma
       '300 MB 以下に分割・軽量化（不要なアートボード外オブジェクト削除やページ分割）してから再度投入してください。',
     );
   }
+}
+
+/**
+ * アップロードされた入力のファイルサイズ・拡張子・マジックバイトを検証し、
+ * 対応フォーマット種別を返す。非対応時は原因と対処法を持つ PreflightError を投げる。
+ */
+export function validateInspectionInput(input: InspectionInput): SourceFileFormat {
+  const fileSize = input.declaredSizeBytes ?? input.bytes.byteLength;
+  validateFileSize(fileSize, input.bytes.byteLength);
 
   const ext = getFileExtension(input.fileName);
 

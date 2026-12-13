@@ -8,6 +8,7 @@ import {
 import {
   createCorruptedPdfBytes,
   createEncryptedPdf,
+  createIllustratorPlaceholderAiBytes,
   createLegacyGrsBytes,
   createNonPdfCompatibleAiBytes,
   createSyntheticPdf,
@@ -35,7 +36,7 @@ describe('検版エンジンシーム: 入力検証と基本構造・レンダ�
       }
     });
 
-    it('PDF 互換データを含まない .ai ファイルを拒否し再保存の対処法を返す', async () => {
+    it('PDF 互換データを含まない .ai ファイル（PostScript 形式）を拒否し再保存の対処法を返す', async () => {
       const bytes = createNonPdfCompatibleAiBytes();
 
       try {
@@ -47,6 +48,16 @@ describe('検版エンジンシーム: 入力検証と基本構造・レンダ�
         expect(pfErr.code).toBe('AI_WITHOUT_PDF_COMPATIBILITY');
         expect(pfErr.recommendation).toContain('PDF 互換ファイルを作成');
       }
+    });
+
+    it('現行 Illustrator の PDF 互換オフ保存（プレースホルダー PDF 付き .ai）を拒否する', async () => {
+      const bytes = await createIllustratorPlaceholderAiBytes();
+
+      await expect(
+        inspectDocument({ fileName: 'placeholder.ai', bytes }),
+      ).rejects.toMatchObject({
+        code: 'AI_WITHOUT_PDF_COMPATIBILITY',
+      });
     });
 
     it('300MB を超えるファイルを拒否する', async () => {
@@ -143,10 +154,26 @@ describe('検版エンジンシーム: 入力検証と基本構造・レンダ�
       expect(result.pages[0].trimSizeMm.width).toBeCloseTo(90, 1);
       expect(result.pages[0].trimSizeMm.height).toBeCloseTo(70, 1);
     });
+
+    it('TrimBox 未設定で CropBox が設定された PDF は CropBox へフォールバックする', async () => {
+      const bytes = await createSyntheticPdf([
+        {
+          mediaWidthMm: 120,
+          mediaHeightMm: 120,
+          cropBoxMm: { x: 10, y: 10, width: 100, height: 90 },
+        },
+      ]);
+
+      const result = await inspectDocument({ fileName: 'crop-only.pdf', bytes });
+
+      expect(result.pages[0].hasTrimBox).toBe(false);
+      expect(result.pages[0].trimSizeMm.width).toBeCloseTo(100, 1);
+      expect(result.pages[0].trimSizeMm.height).toBeCloseTo(90, 1);
+    });
   });
 
   describe('ページレンダリング（MuPDF WASM）', () => {
-    it('指定したページを RGBA 画像としてレンダリングし、有効なピクセルデータと解像度を返す', async () => {
+    it('指定したページを白紙ベース不透明 RGBA 画像としてレンダリングし、有効なピクセルデータと解像度を返す', async () => {
       const bytes = await createSyntheticPdf([{ mediaWidthMm: 100, mediaHeightMm: 100 }]);
 
       const rendered = await renderDocumentPage(bytes, 0, { targetDpi: 72 });
@@ -158,6 +185,12 @@ describe('検版エンジンシーム: 入力検証と基本構造・レンダ�
       expect(rendered.height).toBeLessThanOrEqual(288);
       expect(rendered.effectiveDpi).toBeCloseTo(72, 1);
       expect(rendered.rgba.length).toBe(rendered.width * rendered.height * 4);
+      // 用紙余白（左上 2,2）が透過せず不透明白 (255,255,255,255) で描画されること
+      const marginIdx = (2 * rendered.width + 2) * 4;
+      expect(rendered.rgba[marginIdx]).toBe(255);
+      expect(rendered.rgba[marginIdx + 1]).toBe(255);
+      expect(rendered.rgba[marginIdx + 2]).toBe(255);
+      expect(rendered.rgba[marginIdx + 3]).toBe(255);
       // 描画したシアン系矩形の非白ピクセルが存在することを確認
       const centerIdx = (Math.floor(rendered.height / 2) * rendered.width + Math.floor(rendered.width / 2)) * 4;
       expect(rendered.rgba[centerIdx]).toBeLessThan(100); // R が低い（青・シアン系）

@@ -15,9 +15,14 @@ import {
 import { validateInspectionInput } from './validation';
 
 export * from './types';
-export { validateInspectionInput } from './validation';
+export { validateFileSize, validateInspectionInput } from './validation';
 
 const MM_PER_PT = 25.4 / 72;
+const AI_NO_PDF_COMPAT_MARKERS = [
+  'saved without pdf content',
+  'pdf 互換ファイルを作成',
+  'pdf互換ファイルを作成',
+];
 
 function ptToMm(pt: number): number {
   return pt * MM_PER_PT;
@@ -40,18 +45,33 @@ function boxSizeMm(box: BoxRectPt): SizeMm {
   };
 }
 
-function hasExplicitPageBox(page: PDFPage, boxName: 'TrimBox' | 'BleedBox'): boolean {
+function hasExplicitPageBox(
+  page: PDFPage,
+  boxName: 'CropBox' | 'TrimBox' | 'BleedBox',
+): boolean {
   const pageObj = page.getObject();
   const boxObj = pageObj.get(boxName);
   return !boxObj.isNull();
 }
 
+function isIllustratorNoPdfPlaceholder(page: PDFPage): boolean {
+  const stext = page.toStructuredText('');
+  try {
+    const normalized = stext.asText().replace(/\s+/g, ' ').toLowerCase();
+    return AI_NO_PDF_COMPAT_MARKERS.some((marker) => normalized.includes(marker));
+  } finally {
+    stext.destroy();
+  }
+}
+
 function extractPageGeometry(page: PDFPage, pageIndex: number): PageGeometry {
   const hasTrimBox = hasExplicitPageBox(page, 'TrimBox');
   const hasBleedBox = hasExplicitPageBox(page, 'BleedBox');
+  const hasCropBox = hasExplicitPageBox(page, 'CropBox');
 
   const mediaRect = page.getBounds('MediaBox');
-  const trimRect = hasTrimBox ? page.getBounds('TrimBox') : mediaRect;
+  const trimFallbackRect = hasCropBox ? page.getBounds('CropBox') : mediaRect;
+  const trimRect = hasTrimBox ? page.getBounds('TrimBox') : trimFallbackRect;
   const bleedRect = hasBleedBox ? page.getBounds('BleedBox') : trimRect;
 
   const mediaBoxPt = normalizeBoxRelativeToMedia(mediaRect, mediaRect);
@@ -175,6 +195,13 @@ export async function inspectDocument(
 
       const page = pdfDoc.loadPage(i);
       try {
+        if (i === 0 && sourceFormat === 'ai-pdf-compatible' && isIllustratorNoPdfPlaceholder(page)) {
+          throw new PreflightError(
+            'AI_WITHOUT_PDF_COMPATIBILITY',
+            'この .ai ファイルには PDF 互換データが含まれていません（Illustrator のプレースホルダーのみです）。',
+            'Adobe Illustrator でファイルを開き、保存オプションの「PDF 互換ファイルを作成」をオンにして再保存するか、PDF/X 形式で書き出してください。',
+          );
+        }
         pages.push(extractPageGeometry(page, i));
       } finally {
         page.destroy();
@@ -191,7 +218,6 @@ export async function inspectDocument(
       sourceFormat,
       pdfVersion,
       creator: pdfDoc.getMetaData(mupdf.Document.META_INFO_CREATOR) ?? null,
-      producer: pdfDoc.getMetaData(mupdf.Document.META_INFO_PRODUCER) ?? null,
       pageCount,
       pages,
     };
@@ -242,10 +268,11 @@ export async function renderDocumentPage(
 
       const scale = effectiveDpi / 72;
       const matrix = mupdf.Matrix.scale(scale, scale);
+      // alpha=false で白紙ベースの不透明 RGB を生成し、Canvas 用 RGBA (alpha=255) へ詰め替える
       const pixmap = page.toPixmap(
         matrix,
         mupdf.ColorSpace.DeviceRGB,
-        true,
+        false,
         true,
         undefined,
         'MediaBox',
@@ -253,8 +280,17 @@ export async function renderDocumentPage(
       try {
         const width = pixmap.getWidth();
         const height = pixmap.getHeight();
-        // WASM ヒープのビューから独立したコピーを作成してから pixmap を解放する
-        const rgba = new Uint8ClampedArray(pixmap.getPixels());
+        const rgbPixels = pixmap.getPixels();
+        const pixelCount = width * height;
+        const rgba = new Uint8ClampedArray(pixelCount * 4);
+        for (let p = 0; p < pixelCount; p += 1) {
+          const src = p * 3;
+          const dst = p * 4;
+          rgba[dst] = rgbPixels[src];
+          rgba[dst + 1] = rgbPixels[src + 1];
+          rgba[dst + 2] = rgbPixels[src + 2];
+          rgba[dst + 3] = 255;
+        }
         return {
           pageIndex,
           width,

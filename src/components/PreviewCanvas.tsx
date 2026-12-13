@@ -28,6 +28,31 @@ interface PreviewCanvasProps {
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 8;
 
+interface ViewportState {
+  scale: number;
+  x: number;
+  y: number;
+}
+
+function clampScale(value: number): number {
+  return Math.max(MIN_SCALE, Math.min(MAX_SCALE, value));
+}
+
+function createCenteredViewport(
+  containerWidth: number,
+  containerHeight: number,
+  contentWidth: number,
+  contentHeight: number,
+  rawScale: number,
+): ViewportState {
+  const scale = clampScale(rawScale);
+  return {
+    scale,
+    x: (containerWidth - contentWidth * scale) / 2,
+    y: (containerHeight - contentHeight * scale) / 2,
+  };
+}
+
 export function PreviewCanvas({
   pageGeometry,
   renderedPage,
@@ -38,9 +63,9 @@ export function PreviewCanvas({
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dragCounterRef = useRef(0);
 
-  const [scale, setScale] = useState(1);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
+  const [viewport, setViewport] = useState<ViewportState>({ scale: 1, x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showTrimBox, setShowTrimBox] = useState(true);
@@ -56,13 +81,16 @@ export function PreviewCanvas({
     const availW = Math.max(100, container.clientWidth - padding * 2);
     const availH = Math.max(100, container.clientHeight - padding * 2);
     const fitScale = Math.min(availW / renderedPage.width, availH / renderedPage.height, 2);
-    const clamped = Math.max(MIN_SCALE, Math.min(MAX_SCALE, fitScale));
 
-    setScale(clamped);
-    setOffset({
-      x: (container.clientWidth - renderedPage.width * clamped) / 2,
-      y: (container.clientHeight - renderedPage.height * clamped) / 2,
-    });
+    setViewport(
+      createCenteredViewport(
+        container.clientWidth,
+        container.clientHeight,
+        renderedPage.width,
+        renderedPage.height,
+        fitScale,
+      ),
+    );
   }, [renderedPage]);
 
   const setActualSize = useCallback(() => {
@@ -70,15 +98,15 @@ export function PreviewCanvas({
     if (!container || !renderedPage) return;
 
     // CSS 96dpi 相当の原寸 100% 表示
-    const actualScale = Math.max(
-      MIN_SCALE,
-      Math.min(MAX_SCALE, 96 / renderedPage.effectiveDpi),
+    setViewport(
+      createCenteredViewport(
+        container.clientWidth,
+        container.clientHeight,
+        renderedPage.width,
+        renderedPage.height,
+        96 / renderedPage.effectiveDpi,
+      ),
     );
-    setScale(actualScale);
-    setOffset({
-      x: (container.clientWidth - renderedPage.width * actualScale) / 2,
-      y: (container.clientHeight - renderedPage.height * actualScale) / 2,
-    });
   }, [renderedPage]);
 
   // レンダリング済みピクセルを HTML Canvas へ転送
@@ -115,25 +143,35 @@ export function PreviewCanvas({
       const pivotX = clientX !== undefined ? clientX - rect.left : rect.width / 2;
       const pivotY = clientY !== undefined ? clientY - rect.top : rect.height / 2;
 
-      setScale((prevScale) => {
-        const nextScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, prevScale * factor));
-        const ratio = nextScale / prevScale;
-        setOffset((prevOffset) => ({
-          x: pivotX - (pivotX - prevOffset.x) * ratio,
-          y: pivotY - (pivotY - prevOffset.y) * ratio,
-        }));
-        return nextScale;
+      setViewport((prev) => {
+        const nextScale = clampScale(prev.scale * factor);
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          x: pivotX - (pivotX - prev.x) * ratio,
+          y: pivotY - (pivotY - prev.y) * ratio,
+        };
       });
     },
     [],
   );
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!renderedPage) return;
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-    zoomAtPoint(factor, e.clientX, e.clientY);
-  };
+  // React の onWheel はパッシブ登録されるため、preventDefault が確実に効くようネイティブリスナーで登録する
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !renderedPage) return;
+
+    const handleNativeWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+      zoomAtPoint(factor, e.clientX, e.clientY);
+    };
+
+    container.addEventListener('wheel', handleNativeWheel, { passive: false });
+    return () => {
+      container.removeEventListener('wheel', handleNativeWheel);
+    };
+  }, [renderedPage, zoomAtPoint]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!renderedPage || e.button !== 0) return;
@@ -141,8 +179,8 @@ export function PreviewCanvas({
     dragStartRef.current = {
       x: e.clientX,
       y: e.clientY,
-      originX: offset.x,
-      originY: offset.y,
+      originX: viewport.x,
+      originY: viewport.y,
     };
   };
 
@@ -150,26 +188,35 @@ export function PreviewCanvas({
     if (!isDragging) return;
     const dx = e.clientX - dragStartRef.current.x;
     const dy = e.clientY - dragStartRef.current.y;
-    setOffset({
+    setViewport((prev) => ({
+      ...prev,
       x: dragStartRef.current.originX + dx,
       y: dragStartRef.current.originY + dy,
-    });
+    }));
   };
 
   const handleMouseUp = () => {
     setIsDragging(false);
   };
 
+  const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (isLoading) return;
+    dragCounterRef.current += 1;
+    setIsDragOver(true);
+  };
+
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    setIsDragOver(true);
   };
 
   const handleDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    if (e.currentTarget === e.target) {
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
       setIsDragOver(false);
     }
   };
@@ -177,7 +224,9 @@ export function PreviewCanvas({
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    dragCounterRef.current = 0;
     setIsDragOver(false);
+    if (isLoading) return;
     const file = e.dataTransfer.files?.[0];
     if (file) {
       onDropFile(file);
@@ -185,7 +234,7 @@ export function PreviewCanvas({
   };
 
   const displayZoomPercent = renderedPage
-    ? Math.round(scale * (renderedPage.effectiveDpi / 96) * 100)
+    ? Math.round(viewport.scale * (renderedPage.effectiveDpi / 96) * 100)
     : 100;
 
   // MediaBox 基準の pt → レンダリング px 変換倍率
@@ -201,6 +250,7 @@ export function PreviewCanvas({
   return (
     <main
       className="relative flex flex-1 flex-col overflow-hidden bg-slate-950"
+      onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
@@ -305,7 +355,6 @@ export function PreviewCanvas({
       {/* メインビューポート */}
       <div
         ref={containerRef}
-        onWheel={handleWheel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -341,12 +390,12 @@ export function PreviewCanvas({
         {renderedPage && pageGeometry && (
           <div
             style={{
-              transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
+              transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`,
               transformOrigin: '0 0',
               width: renderedPage.width,
               height: renderedPage.height,
             }}
-            className="checker-bg relative shadow-2xl ring-1 ring-slate-700"
+            className="relative bg-white shadow-2xl ring-1 ring-slate-700"
           >
             <canvas
               ref={canvasRef}
@@ -366,8 +415,8 @@ export function PreviewCanvas({
                   height={(pageGeometry.bleedBoxPt.y1 - pageGeometry.bleedBoxPt.y0) * ptToPxY}
                   fill="none"
                   stroke="#f472b6"
-                  strokeWidth={1.5 / scale}
-                  strokeDasharray={`${6 / scale} ${4 / scale}`}
+                  strokeWidth={1.5 / viewport.scale}
+                  strokeDasharray={`${6 / viewport.scale} ${4 / viewport.scale}`}
                 />
               )}
 
@@ -379,7 +428,7 @@ export function PreviewCanvas({
                   height={(pageGeometry.trimBoxPt.y1 - pageGeometry.trimBoxPt.y0) * ptToPxY}
                   fill="none"
                   stroke="#22d3ee"
-                  strokeWidth={1.5 / scale}
+                  strokeWidth={1.5 / viewport.scale}
                 />
               )}
             </svg>
