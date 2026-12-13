@@ -1,3 +1,4 @@
+import { isArtworkPlateRole } from './plateClassifier';
 import {
   EyedropperPlateValue,
   EyedropperSample,
@@ -130,7 +131,7 @@ export function sampleSeparationsAt(
     const ch = channelById.get(plate.id);
     const raw = ch ? ch[idx] : 0;
     const percent = Math.round((raw / 255) * 1000) / 10;
-    if (plate.role === 'process' || plate.role === 'spot') {
+    if (isArtworkPlateRole(plate.role)) {
       tacRaw += percent;
     }
     return {

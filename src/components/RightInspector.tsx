@@ -44,6 +44,8 @@ function formatFontSize(pt: number, unitMode: TextUnitMode): string {
   return `${pt.toFixed(1)} pt`;
 }
 
+type SeverityFilter = 'all' | IssueSeverity | 'ok';
+
 export function RightInspector({
   document,
   activePageIndex,
@@ -51,14 +53,14 @@ export function RightInspector({
   textUnitMode,
   onSelectIssue,
 }: RightInspectorProps) {
-  const [severityFilter, setSeverityFilter] = useState<'all' | IssueSeverity>('all');
+  const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | IssueCategory>('all');
   const [currentPageOnly, setCurrentPageOnly] = useState(false);
 
   const activePageNumber = activePageIndex + 1;
 
   const filteredIssues = useMemo(() => {
-    if (!document) return [];
+    if (!document || severityFilter === 'ok') return [];
     return document.issues.filter((issue) => {
       if (severityFilter !== 'all' && issue.severity !== severityFilter) return false;
       if (categoryFilter !== 'all' && issue.category !== categoryFilter) return false;
@@ -66,6 +68,14 @@ export function RightInspector({
       return true;
     });
   }, [document, severityFilter, categoryFilter, currentPageOnly, activePageNumber]);
+
+  const filteredPassedChecks = useMemo(() => {
+    if (!document) return [];
+    if (severityFilter !== 'all' && severityFilter !== 'ok') return [];
+    return document.summary.passedChecks.filter(
+      (chk) => categoryFilter === 'all' || chk.category === categoryFilter,
+    );
+  }, [document, severityFilter, categoryFilter]);
 
   const summary = document?.summary ?? null;
 
@@ -103,7 +113,7 @@ export function RightInspector({
         </div>
       ) : (
         <>
-          {/* 総合判定サマリー */}
+          {/* 総合判定サマリー（NG / 警告 / OK） */}
           <div className="shrink-0 space-y-2.5 border-b border-slate-800 bg-slate-950/40 p-3">
             <div className="grid grid-cols-3 gap-2 text-center">
               <button
@@ -138,18 +148,25 @@ export function RightInspector({
 
               <button
                 type="button"
-                onClick={() => setSeverityFilter('all')}
+                onClick={() => setSeverityFilter((v) => (v === 'ok' ? 'all' : 'ok'))}
                 className={`cursor-pointer rounded-lg border p-2 transition ${
-                  severityFilter === 'all'
-                    ? 'border-sky-500/60 bg-sky-500/15'
-                    : 'border-slate-800 bg-slate-900/80 hover:border-slate-700'
+                  severityFilter === 'ok'
+                    ? 'border-emerald-500 bg-emerald-500/20'
+                    : 'border-slate-800 bg-slate-900/80 hover:border-emerald-500/50'
                 }`}
               >
-                <div className="text-[10px] text-slate-400">印刷版数</div>
-                <div className="font-mono text-lg font-bold text-slate-200">
-                  {summary.printablePlateCount}
+                <div className="text-[10px] text-emerald-300">OK</div>
+                <div className="font-mono text-lg font-bold text-emerald-400">
+                  {summary.okCount}
                 </div>
               </button>
+            </div>
+
+            <div className="flex items-center justify-between rounded bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-400">
+              <span>印刷対象版数（抜き型除外）</span>
+              <span className="font-mono font-semibold text-slate-200">
+                {summary.printablePlateCount} 版
+              </span>
             </div>
 
             {/* カテゴリ・ページフィルタ */}
@@ -185,112 +202,130 @@ export function RightInspector({
             </div>
           </div>
 
-          {/* 指摘リスト */}
+          {/* 指摘・OK チェック結果リスト */}
           <div className="flex-1 space-y-2 overflow-y-auto p-3 text-xs">
-            {document.issues.length === 0 ? (
-              <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/40 p-4 text-center">
-                <CheckCircle2 className="mx-auto mb-2 h-7 w-7 text-emerald-400" />
-                <p className="font-semibold text-emerald-200">基本構造チェック合格</p>
-                <p className="mt-1 text-[11px] leading-relaxed text-emerald-200/75">
-                  塗り足し・フォント・画像解像度・カラー空間・使用版数のすべての基準を満たしています。
-                </p>
-              </div>
-            ) : filteredIssues.length === 0 ? (
+            {filteredIssues.length === 0 && filteredPassedChecks.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-slate-400">
-                現在のフィルタ条件に一致する指摘はありません。
+                現在のフィルタ条件に一致する項目はありません。
               </div>
             ) : (
-              filteredIssues.map((issue) => {
-                const isSelected = issue.id === selectedIssueId;
-                const isError = issue.severity === 'error';
-                const isWarning = issue.severity === 'warning';
+              <>
+                {filteredIssues.map((issue) => {
+                  const isSelected = issue.id === selectedIssueId;
+                  const isError = issue.severity === 'error';
+                  const isWarning = issue.severity === 'warning';
+                  const formattedMeasured =
+                    issue.fontSizePt !== undefined
+                      ? issue.ruleId === 'font-not-outlined' && issue.measuredValue
+                        ? `${formatFontSize(issue.fontSizePt, textUnitMode)} / ${issue.measuredValue}`
+                        : formatFontSize(issue.fontSizePt, textUnitMode)
+                      : issue.measuredValue;
+                  const formattedThreshold =
+                    issue.thresholdPt !== undefined
+                      ? `${formatFontSize(issue.thresholdPt, textUnitMode)} 以上`
+                      : issue.thresholdValue;
 
-                return (
+                  return (
+                    <div
+                      key={issue.id}
+                      onClick={() => onSelectIssue(issue)}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectIssue(issue);
+                        }
+                      }}
+                      className={`cursor-pointer rounded-lg border p-2.5 transition ${
+                        isSelected
+                          ? isError
+                            ? 'border-rose-400 bg-rose-950/50 ring-1 ring-rose-400/50'
+                            : 'border-amber-400 bg-amber-950/50 ring-1 ring-amber-400/50'
+                          : 'border-slate-800 bg-slate-950/70 hover:border-slate-700 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        {isError ? (
+                          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                        ) : isWarning ? (
+                          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                        ) : (
+                          <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                        )}
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="font-medium leading-snug text-slate-100">
+                              {issue.title}
+                            </span>
+                            {isSelected ? (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            )}
+                          </div>
+
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">
+                              {CATEGORY_LABELS[issue.category]}
+                            </span>
+                            <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-slate-400">
+                              P.{issue.pageNumber}
+                            </span>
+                            {formattedMeasured && (
+                              <span className="font-mono text-slate-300">
+                                実測: {formattedMeasured}
+                              </span>
+                            )}
+                            {issue.bboxPt && (
+                              <span
+                                className="ml-auto inline-flex items-center gap-0.5 text-sky-400"
+                                title="クリックしてキャンバス上の該当箇所へズーム"
+                              >
+                                <Crosshair className="h-3 w-3" />
+                                <span>位置表示</span>
+                              </span>
+                            )}
+                          </div>
+
+                          {isSelected && (
+                            <div className="mt-2.5 space-y-2 border-t border-slate-800/90 pt-2 text-[11px] leading-relaxed">
+                              <p className="text-slate-300">{issue.detail}</p>
+                              {formattedThreshold && (
+                                <p className="font-mono text-[10px] text-slate-400">
+                                  基準値: {formattedThreshold}
+                                </p>
+                              )}
+                              <div className="rounded bg-slate-900/90 p-2 text-slate-200 ring-1 ring-slate-700/80">
+                                <span className="font-semibold text-sky-300">修正ガイド: </span>
+                                {issue.recommendation}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {filteredPassedChecks.map((chk) => (
                   <div
-                    key={issue.id}
-                    onClick={() => onSelectIssue(issue)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectIssue(issue);
-                      }
-                    }}
-                    className={`cursor-pointer rounded-lg border p-2.5 transition ${
-                      isSelected
-                        ? isError
-                          ? 'border-rose-400 bg-rose-950/50 ring-1 ring-rose-400/50'
-                          : 'border-amber-400 bg-amber-950/50 ring-1 ring-amber-400/50'
-                        : 'border-slate-800 bg-slate-950/70 hover:border-slate-700 hover:bg-slate-900'
-                    }`}
+                    key={chk.category}
+                    className="rounded-lg border border-emerald-500/25 bg-emerald-950/25 p-2.5"
                   >
                     <div className="flex items-start gap-2">
-                      {isError ? (
-                        <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
-                      ) : isWarning ? (
-                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                      ) : (
-                        <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
-                      )}
-
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="font-medium leading-snug text-slate-100">
-                            {issue.title}
-                          </span>
-                          {isSelected ? (
-                            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                          )}
-                        </div>
-
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[10px]">
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">
-                            {CATEGORY_LABELS[issue.category]}
-                          </span>
-                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-slate-400">
-                            P.{issue.pageNumber}
-                          </span>
-                          {issue.measuredValue && (
-                            <span className="font-mono text-slate-300">
-                              実測:{' '}
-                              {issue.fontSizePt !== undefined
-                                ? formatFontSize(issue.fontSizePt, textUnitMode)
-                                : issue.measuredValue}
-                            </span>
-                          )}
-                          {issue.bboxPt && (
-                            <span
-                              className="ml-auto inline-flex items-center gap-0.5 text-sky-400"
-                              title="クリックしてキャンバス上の該当箇所へズーム"
-                            >
-                              <Crosshair className="h-3 w-3" />
-                              <span>位置表示</span>
-                            </span>
-                          )}
-                        </div>
-
-                        {isSelected && (
-                          <div className="mt-2.5 space-y-2 border-t border-slate-800/90 pt-2 text-[11px] leading-relaxed">
-                            <p className="text-slate-300">{issue.detail}</p>
-                            {issue.thresholdValue && (
-                              <p className="font-mono text-[10px] text-slate-400">
-                                基準値: {issue.thresholdValue}
-                              </p>
-                            )}
-                            <div className="rounded bg-slate-900/90 p-2 text-slate-200 ring-1 ring-slate-700/80">
-                              <span className="font-semibold text-sky-300">修正ガイド: </span>
-                              {issue.recommendation}
-                            </div>
-                          </div>
-                        )}
+                        <p className="font-medium text-emerald-200">{chk.title}</p>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-emerald-200/70">
+                          {chk.detail}
+                        </p>
                       </div>
                     </div>
                   </div>
-                );
-              })
+                ))}
+              </>
             )}
           </div>
         </>

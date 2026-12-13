@@ -160,12 +160,33 @@ export function App() {
     );
   }, [documentResult]);
 
-  const handleChangePlateRole = useCallback((plateId: string, role: PlateRole) => {
-    setDocumentResult((prev) => {
-      if (!prev) return prev;
-      return reapplyPlateRoles(prev, { [plateId]: role });
-    });
-  }, []);
+  const handleChangePlateRole = useCallback(
+    async (plateId: string, role: PlateRole) => {
+      if (!documentResult) return;
+      const updated = reapplyPlateRoles(documentResult, { [plateId]: role });
+      setDocumentResult(updated);
+
+      // 白版が 0 枚になった場合は白版強調モードを通常へ戻す
+      if (!updated.plates.some((p) => p.role === 'white')) {
+        setWhiteDisplayMode('normal');
+      }
+
+      // ノックアウト有無が役割変更で変わるため、Worker で分版チャンネルを再生成して整合性を保つ
+      const client = clientRef.current;
+      if (!client) return;
+      try {
+        const { rendered, separations: sepData } = await client.renderPage(
+          activePageIndex,
+          updated.plates,
+        );
+        setRenderedPage(rendered);
+        setSeparations(sepData);
+      } catch {
+        // 既存の分版データで表示を維持
+      }
+    },
+    [documentResult, activePageIndex],
+  );
 
   const handleSelectIssue = useCallback(
     async (issue: PreflightIssue) => {

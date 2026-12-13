@@ -616,11 +616,7 @@ export function PreviewCanvas({
 
             <div className="mb-2 flex items-center justify-between rounded bg-slate-950/90 px-2 py-1">
               <span className="text-[10px] text-slate-400">総インキ量 (TAC)</span>
-              <span
-                className={`font-mono text-xs font-bold ${
-                  eyedropper.sample.tacPercent > 300 ? 'text-rose-400' : 'text-emerald-300'
-                }`}
-              >
+              <span className="font-mono text-xs font-bold text-sky-300">
                 {eyedropper.sample.tacPercent.toFixed(1)}%
               </span>
             </div>

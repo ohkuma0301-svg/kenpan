@@ -100,9 +100,20 @@ export type IssueSeverity = 'error' | 'warning' | 'info';
 
 export type IssueCategory = 'geometry' | 'font' | 'image' | 'color' | 'plate';
 
+export type PreflightRuleId =
+  | 'bleed-missing'
+  | 'bleed-insufficient'
+  | 'font-not-outlined'
+  | 'text-too-small'
+  | 'reverse-text-too-small'
+  | 'image-low-dpi'
+  | 'rgb-color-used'
+  | 'lab-color-used'
+  | 'plate-count-exceeded';
+
 export interface PreflightIssue {
   id: string;
-  ruleId: string;
+  ruleId: PreflightRuleId;
   pageNumber: number;
   severity: IssueSeverity;
   category: IssueCategory;
@@ -110,19 +121,28 @@ export interface PreflightIssue {
   detail: string;
   measuredValue?: string;
   thresholdValue?: string;
-  /** フォントサイズ関連の指摘における pt 値（pt / Q 切替表示用） */
+  /** フォントサイズ関連の指摘における実測 pt 値（pt / Q 切替表示用） */
   fontSizePt?: number;
+  /** フォントサイズ関連の指摘における基準 pt 値（pt / Q 切替表示用） */
+  thresholdPt?: number;
   recommendation: string;
   /** MediaBox 原点基準のレンダリング座標系（pt, 左上原点） */
   bboxPt?: BoxRectPt;
 }
 
+export interface PassedCheckItem {
+  category: IssueCategory;
+  title: string;
+  detail: string;
+}
+
 export interface InspectionSummary {
   errorCount: number;
   warningCount: number;
-  infoCount: number;
+  okCount: number;
   printablePlateCount: number;
   status: 'ng' | 'warning' | 'ok';
+  passedChecks: PassedCheckItem[];
 }
 
 export interface InspectionInput {

@@ -3,7 +3,9 @@
 import {
   DEFAULT_RENDER_DPI,
   PageSeparationData,
+  PlateInfo,
   PreflightError,
+  RenderedPageImage,
   inspectDocument,
   renderDocumentPage,
   renderPageSeparations,
@@ -24,6 +26,28 @@ function collectSeparationTransfers(separations: PageSeparationData): Transferab
     }
   }
   return Array.from(buffers);
+}
+
+async function renderPageBundle(
+  bytes: Uint8Array,
+  pageIndex: number,
+  plates: PlateInfo[],
+): Promise<{
+  rendered: RenderedPageImage;
+  separations: PageSeparationData;
+  transfers: Transferable[];
+}> {
+  const rendered = await renderDocumentPage(bytes, pageIndex, {
+    targetDpi: DEFAULT_RENDER_DPI,
+  });
+  const separations = await renderPageSeparations(bytes, pageIndex, plates, {
+    targetDpi: DEFAULT_RENDER_DPI,
+  });
+  const transfers: Transferable[] = [
+    rendered.rgba.buffer,
+    ...collectSeparationTransfers(separations),
+  ];
+  return { rendered, separations, transfers };
 }
 
 function serializeError(id: number, err: unknown): WorkerResponse {
@@ -81,28 +105,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         },
       });
 
-      const rendered = await renderDocumentPage(bytes, req.pageIndex, {
-        targetDpi: DEFAULT_RENDER_DPI,
-      });
-      const separations = await renderPageSeparations(bytes, req.pageIndex, result.plates, {
-        targetDpi: DEFAULT_RENDER_DPI,
-      });
-
-      const transfers: Transferable[] = [
-        rendered.rgba.buffer,
-        ...collectSeparationTransfers(separations),
-      ];
-
-      postResponse(
-        {
-          id: req.id,
-          type: 'inspected',
-          result,
-          rendered,
-          separations,
-        },
-        transfers,
+      const { rendered, separations, transfers } = await renderPageBundle(
+        bytes,
+        req.pageIndex,
+        result.plates,
       );
+
+      postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
       return;
     }
 
@@ -125,27 +134,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         },
       });
 
-      const rendered = await renderDocumentPage(cachedBytes, req.pageIndex, {
-        targetDpi: DEFAULT_RENDER_DPI,
-      });
-      const separations = await renderPageSeparations(cachedBytes, req.pageIndex, req.plates, {
-        targetDpi: DEFAULT_RENDER_DPI,
-      });
-
-      const transfers: Transferable[] = [
-        rendered.rgba.buffer,
-        ...collectSeparationTransfers(separations),
-      ];
-
-      postResponse(
-        {
-          id: req.id,
-          type: 'rendered',
-          rendered,
-          separations,
-        },
-        transfers,
+      const { rendered, separations, transfers } = await renderPageBundle(
+        cachedBytes,
+        req.pageIndex,
+        req.plates,
       );
+
+      postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);
     }
   } catch (err) {
     if (req.type === 'inspect-and-render') {

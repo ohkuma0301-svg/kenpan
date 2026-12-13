@@ -13,6 +13,8 @@ import {
   RawPlateRecord,
   cmykToPreviewRgb,
   isProcessPlateName,
+  matchesAnyPlateKeyword,
+  mergePlateRecord,
   parseSpotNamesFromColorSpaceName,
 } from './plateClassifier';
 import {
@@ -59,15 +61,36 @@ function inspectFontDescriptorEmbedded(descriptor: PDFObject): boolean {
   );
 }
 
-function collectFontEmbeddingMap(
+function walkResourcesAndForms(
   resources: PDFObject,
-  map: Map<string, FontEmbeddingInfo>,
-  visited: Set<number>,
+  visitor: (res: PDFObject) => void,
+  visited = new Set<number>(),
 ): void {
   if (resources.isNull() || !resources.isDictionary()) return;
+  visitor(resources);
 
-  const fonts = resources.get('Font');
-  if (!fonts.isNull() && fonts.isDictionary()) {
+  const xobjects = resources.get('XObject');
+  if (xobjects.isNull() || !xobjects.isDictionary()) return;
+  xobjects.forEach((xobj) => {
+    if (xobj.isNull()) return;
+    const objNum = xobj.isIndirect() ? xobj.asIndirect() : -1;
+    if (objNum > 0) {
+      if (visited.has(objNum)) return;
+      visited.add(objNum);
+    }
+    if (!xobj.isDictionary()) return;
+    const subtype = xobj.get('Subtype');
+    if (!subtype.isNull() && subtype.asName() === 'Form') {
+      walkResourcesAndForms(xobj.get('Resources'), visitor, visited);
+    }
+  });
+}
+
+function collectFontEmbeddingMap(resources: PDFObject): Map<string, FontEmbeddingInfo> {
+  const map = new Map<string, FontEmbeddingInfo>();
+  walkResourcesAndForms(resources, (res) => {
+    const fonts = res.get('Font');
+    if (fonts.isNull() || !fonts.isDictionary()) return;
     fonts.forEach((fontObj) => {
       if (fontObj.isNull() || !fontObj.isDictionary()) return;
       const baseFontObj = fontObj.get('BaseFont');
@@ -94,25 +117,8 @@ function collectFontEmbeddingMap(
       map.set(rawName, info);
       map.set(cleanName, info);
     });
-  }
-
-  // Form XObject 内のネストされたリソースも走査
-  const xobjects = resources.get('XObject');
-  if (!xobjects.isNull() && xobjects.isDictionary()) {
-    xobjects.forEach((xobj) => {
-      if (xobj.isNull()) return;
-      const objNum = xobj.isIndirect() ? xobj.asIndirect() : -1;
-      if (objNum > 0) {
-        if (visited.has(objNum)) return;
-        visited.add(objNum);
-      }
-      if (!xobj.isDictionary()) return;
-      const subtype = xobj.get('Subtype');
-      if (!subtype.isNull() && subtype.asName() === 'Form') {
-        collectFontEmbeddingMap(xobj.get('Resources'), map, visited);
-      }
-    });
-  }
+  });
+  return map;
 }
 
 function extractSpotPreviewColorFromArray(csObj: PDFObject): [number, number, number] | null {
@@ -146,15 +152,11 @@ function extractSpotPreviewColorFromArray(csObj: PDFObject): [number, number, nu
   return null;
 }
 
-function collectSpotPreviewColors(
-  resources: PDFObject,
-  map: Map<string, SpotPreviewColor>,
-  visited: Set<number>,
-): void {
-  if (resources.isNull() || !resources.isDictionary()) return;
-
-  const csDict = resources.get('ColorSpace');
-  if (!csDict.isNull() && csDict.isDictionary()) {
+function collectSpotPreviewColors(resources: PDFObject): Map<string, SpotPreviewColor> {
+  const map = new Map<string, SpotPreviewColor>();
+  walkResourcesAndForms(resources, (res) => {
+    const csDict = res.get('ColorSpace');
+    if (csDict.isNull() || !csDict.isDictionary()) return;
     csDict.forEach((csObj) => {
       if (csObj.isNull() || !csObj.isArray() || csObj.length < 2) return;
       const csType = csObj.get(0).asName();
@@ -167,27 +169,15 @@ function collectSpotPreviewColors(
         }
       }
     });
-  }
-
-  const xobjects = resources.get('XObject');
-  if (!xobjects.isNull() && xobjects.isDictionary()) {
-    xobjects.forEach((xobj) => {
-      if (xobj.isNull()) return;
-      const objNum = xobj.isIndirect() ? xobj.asIndirect() : -1;
-      if (objNum > 0) {
-        if (visited.has(objNum)) return;
-        visited.add(objNum);
-      }
-      if (!xobj.isDictionary()) return;
-      const subtype = xobj.get('Subtype');
-      if (!subtype.isNull() && subtype.asName() === 'Form') {
-        collectSpotPreviewColors(xobj.get('Resources'), map, visited);
-      }
-    });
-  }
+  });
+  return map;
 }
 
-function isWhiteOrReverseColor(cs: ColorSpace | null, color: number[]): boolean {
+function isWhiteOrReverseColor(
+  cs: ColorSpace | null,
+  color: number[],
+  whiteKeywords: string[],
+): boolean {
   if (!cs) return false;
   if (cs.isCMYK() && color.length >= 4) {
     return color[0] < 0.01 && color[1] < 0.01 && color[2] < 0.01 && color[3] < 0.01;
@@ -199,7 +189,7 @@ function isWhiteOrReverseColor(cs: ColorSpace | null, color: number[]): boolean 
     return color[0] > 0.98 && color[1] > 0.98 && color[2] > 0.98;
   }
   const spots = parseSpotNamesFromColorSpaceName(cs.getName());
-  if (spots.length === 1 && /white|白|シロ|opaque/i.test(spots[0])) {
+  if (spots.length === 1 && matchesAnyPlateKeyword(spots, whiteKeywords)) {
     return true;
   }
   return false;
@@ -239,29 +229,13 @@ export function analyzePageStructure(
       }
       return;
     }
-    const key = `${kind}:${name}`;
-    const existing = plateRecords.get(key);
-    if (existing) {
-      if (!existing.usedOnPages.includes(pageNumber)) {
-        existing.usedOnPages.push(pageNumber);
-      }
-      for (const l of activeLayers) {
-        if (!existing.layerNames.includes(l)) {
-          existing.layerNames.push(l);
-        }
-      }
-      if (!existing.previewRgb && previewRgb) {
-        existing.previewRgb = previewRgb;
-      }
-    } else {
-      plateRecords.set(key, {
-        name,
-        kind,
-        previewRgb,
-        layerNames: [...activeLayers],
-        usedOnPages: [pageNumber],
-      });
-    }
+    mergePlateRecord(plateRecords, {
+      name,
+      kind,
+      previewRgb,
+      layerNames: activeLayers.filter(Boolean),
+      usedOnPages: [pageNumber],
+    });
   };
 
   // 1. 塗り足し（BleedBox）チェック
@@ -302,10 +276,8 @@ export function analyzePageStructure(
 
   // 2. リソース辞書からフォント埋め込み状況と特色代替色を事前抽出
   const resources = page.getObject().get('Resources');
-  const fontMap = new Map<string, FontEmbeddingInfo>();
-  collectFontEmbeddingMap(resources, fontMap, new Set());
-  const spotColorMap = new Map<string, SpotPreviewColor>();
-  collectSpotPreviewColors(resources, spotColorMap, new Set());
+  const fontMap = collectFontEmbeddingMap(resources);
+  const spotColorMap = collectSpotPreviewColors(resources);
 
   // 3. MuPDF Device 1 パス走査によるオブジェクト厳密解析
   const layerStack: string[] = [];
@@ -322,7 +294,8 @@ export function analyzePageStructure(
   ) => {
     if (!cs) return;
 
-    if (cs.isRGB()) {
+    const csName = cs.getName();
+    if (cs.isRGB() || (cs.isIndexed() && /rgb/i.test(csName))) {
       if (reportedRgbCount.value < MAX_COLOR_ISSUES_PER_TYPE) {
         reportedRgbCount.value += 1;
         issues.push({
@@ -415,18 +388,21 @@ export function analyzePageStructure(
     const bboxPt = normalizeRect(rawBounds, mediaRect);
     inspectColorUsage(cs, color, bboxPt, 'テキスト');
 
-    const isReverse = isWhiteOrReverseColor(cs, color);
+    const isReverse = isWhiteOrReverseColor(cs, color, ruleConfig.keywordRules.white);
 
     text.walk({
       beginSpan(font: Font, trm: Matrix) {
         const rawFontName = font.getName() || '不明なフォント';
         const cleanFontName = rawFontName.replace(/^[A-Z]{6}\+/, '');
         const embedInfo = fontMap.get(rawFontName) ?? fontMap.get(cleanFontName);
-        const embedded = embedInfo ? embedInfo.embedded : true;
+        // fontMap に存在しない場合は代替フォント置換（未埋め込み）の可能性があるため false 側へ倒す
+        const embedded = embedInfo ? embedInfo.embedded : false;
 
-        // テキスト行列と CTM を合成して実寸フォントサイズ（pt）を算出
+        // テキスト行列と CTM を合成し、長体・平体でも最小側スケールを安全基準の実寸フォントサイズ（pt）とする
         const combined = mupdf.Matrix.concat(trm, ctm);
-        const fontSizePt = Math.hypot(combined[0], combined[1]);
+        const scaleX = Math.hypot(combined[0], combined[1]);
+        const scaleY = Math.hypot(combined[2], combined[3]);
+        const fontSizePt = Math.min(scaleX, scaleY);
 
         if (!reportedUnoutlinedFonts.has(cleanFontName)) {
           reportedUnoutlinedFonts.add(cleanFontName);
@@ -438,7 +414,7 @@ export function analyzePageStructure(
             category: 'font',
             title: `未アウトライン文字が残っています（${cleanFontName}）`,
             detail: `フォント「${cleanFontName}」（埋め込み: ${embedded ? 'あり' : 'なし'}、サイズ約 ${fontSizePt.toFixed(1)} pt）がアウトライン化されていません。`,
-            measuredValue: `${fontSizePt.toFixed(1)} pt / 埋め込み${embedded ? 'あり' : 'なし'}`,
+            measuredValue: `埋め込み${embedded ? 'あり' : 'なし'}`,
             thresholdValue: 'アウトライン化済み',
             fontSizePt,
             recommendation: embedded
@@ -461,6 +437,7 @@ export function analyzePageStructure(
               measuredValue: `${fontSizePt.toFixed(1)} pt`,
               thresholdValue: `${ruleConfig.minReverseTextPt.toFixed(1)} pt 以上`,
               fontSizePt,
+              thresholdPt: ruleConfig.minReverseTextPt,
               recommendation: `白抜き文字は ${ruleConfig.minReverseTextPt.toFixed(1)} pt 以上へ拡大するか、背景の掛け合わせ版数を減らしてください。`,
               bboxPt,
             });
@@ -476,6 +453,7 @@ export function analyzePageStructure(
               measuredValue: `${fontSizePt.toFixed(1)} pt`,
               thresholdValue: `${ruleConfig.minTextPt.toFixed(1)} pt 以上`,
               fontSizePt,
+              thresholdPt: ruleConfig.minTextPt,
               recommendation: `印刷方式の基準に合わせて ${ruleConfig.minTextPt.toFixed(1)} pt 以上へサイズアップしてください。`,
               bboxPt,
             });
@@ -487,7 +465,8 @@ export function analyzePageStructure(
 
   const device = new mupdf.Device({
     beginLayer(name) {
-      if (name) layerStack.push(name);
+      // endLayer と 1:1 対応させるため空名でも必ず push する
+      layerStack.push(name ?? '');
     },
     endLayer() {
       layerStack.pop();

@@ -1,46 +1,36 @@
-import mupdf, { Color, ColorSpace, Matrix, PDFPage } from 'mupdf';
+import mupdf, {
+  BlendMode,
+  Color,
+  ColorSpace,
+  DrawDevice,
+  Image as MuPdfImage,
+  Matrix,
+  PDFPage,
+  Path,
+  Rect,
+  StrokeState,
+  Text,
+} from 'mupdf';
 import {
   PROCESS_PLATES,
   isProcessPlateName,
+  isSpecialLayerPlateRole,
   parseSpotNamesFromColorSpaceName,
 } from './plateClassifier';
-import { openValidatedPdfDocument } from './preflightEngine';
+import {
+  computePageRenderScale,
+  openValidatedPdfDocument,
+  validatePageIndex,
+} from './preflightEngine';
 import {
   DEFAULT_MAX_TOTAL_PIXELS,
   DEFAULT_RENDER_DPI,
   PageSeparationData,
   PlateInfo,
   PlateRole,
-  PreflightError,
   RenderPageOptions,
   SeparationChannel,
 } from './types';
-
-function computeRenderScale(
-  page: PDFPage,
-  targetDpi: number,
-  maxTotalPixels: number,
-): { effectiveDpi: number; scale: number; wasDownscaled: boolean; width: number; height: number } {
-  const mediaRect = page.getBounds('MediaBox');
-  const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
-  const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
-
-  const rawScale = targetDpi / 72;
-  const estimatedPixels = widthPt * rawScale * (heightPt * rawScale);
-
-  let effectiveDpi = targetDpi;
-  let wasDownscaled = false;
-  if (estimatedPixels > maxTotalPixels) {
-    const factor = Math.sqrt(maxTotalPixels / estimatedPixels);
-    effectiveDpi = Math.max(1, targetDpi * factor);
-    wasDownscaled = true;
-  }
-
-  const scale = effectiveDpi / 72;
-  const width = Math.max(1, Math.ceil(widthPt * scale));
-  const height = Math.max(1, Math.ceil(heightPt * scale));
-  return { effectiveDpi, scale, wasDownscaled, width, height };
-}
 
 function resolveSpotTint(
   cs: ColorSpace | null,
@@ -69,8 +59,68 @@ function isSpecialNonKnockoutSpot(
   if (spotNames.length === 0) return false;
   return spotNames.every((name) => {
     const role = roleByName.get(name);
-    return role === 'white' || role === 'varnish' || role === 'dieline';
+    return role !== undefined && isSpecialLayerPlateRole(role);
   });
+}
+
+/**
+ * DrawDevice への共通クリッピング・マスク・グループ転送コールバックを生成する。
+ */
+function createPassThroughCallbacks(drawDev: DrawDevice) {
+  return {
+    clipPath(path: Path, evenOdd: boolean, ctm: Matrix) {
+      drawDev.clipPath(path, evenOdd, ctm);
+    },
+    clipStrokePath(path: Path, stroke: StrokeState, ctm: Matrix) {
+      drawDev.clipStrokePath(path, stroke, ctm);
+    },
+    clipText(text: Text, ctm: Matrix) {
+      drawDev.clipText(text, ctm);
+    },
+    clipStrokeText(text: Text, stroke: StrokeState, ctm: Matrix) {
+      drawDev.clipStrokeText(text, stroke, ctm);
+    },
+    clipImageMask(image: MuPdfImage, ctm: Matrix) {
+      drawDev.clipImageMask(image, ctm);
+    },
+    popClip() {
+      drawDev.popClip();
+    },
+    beginMask(bbox: Rect, luminosity: boolean, colorspace: ColorSpace, color: number[]) {
+      drawDev.beginMask(bbox, luminosity, colorspace, color as Color);
+    },
+    endMask() {
+      drawDev.endMask();
+    },
+    beginGroup(
+      bbox: Rect,
+      colorspace: ColorSpace,
+      isolated: boolean,
+      knockout: boolean,
+      blendmode: BlendMode,
+      alpha: number,
+    ) {
+      drawDev.beginGroup(bbox, colorspace, isolated, knockout, blendmode, alpha);
+    },
+    endGroup() {
+      drawDev.endGroup();
+    },
+  };
+}
+
+/**
+ * MediaBox 原点に揃えた描画変換行列を生成する（MediaBox ≠ CropBox でも 1px ズレなし）。
+ */
+function buildMediaOriginScaleMatrix(page: PDFPage, scale: number): Matrix {
+  const mediaRect = page.getBounds('MediaBox');
+  const cropRect = page.getBounds('CropBox');
+  const dx = cropRect[0] - mediaRect[0];
+  const dy = cropRect[1] - mediaRect[1];
+  const scaleMat = mupdf.Matrix.scale(scale, scale);
+  if (Math.abs(dx) < 0.001 && Math.abs(dy) < 0.001) {
+    return scaleMat;
+  }
+  return mupdf.Matrix.concat(mupdf.Matrix.translate(dx, dy), scaleMat);
 }
 
 function renderProcessChannels(
@@ -91,7 +141,7 @@ function renderProcessChannels(
 
   if (!hasSpotPlates) {
     const pm = page.toPixmap(
-      scaleMatrix,
+      mupdf.Matrix.scale(scaleMatrix[0], scaleMatrix[3]),
       mupdf.ColorSpace.DeviceCMYK,
       false,
       true,
@@ -119,7 +169,6 @@ function renderProcessChannels(
     return result;
   }
 
-  // 特色を含むページ: DrawDevice フィルターにより特色をプロセス CMYK チャンネルから厳密に分離する
   const cmykPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceCMYK, [0, 0, width, height], false);
   cmykPm.clear(0);
   const drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, cmykPm);
@@ -136,10 +185,8 @@ function renderProcessChannels(
         return { skip: false, cs: mupdf.ColorSpace.DeviceCMYK, color: [t, t, t, t] };
       }
       if (isSpecialNonKnockoutSpot(spotNames, roleByName)) {
-        // 白版・ニス・抜き型はプロセス版へ描かず、下の絵柄もノックアウトしない
         return { skip: true, cs: mupdf.ColorSpace.DeviceCMYK, color: [0, 0, 0, 0] };
       }
-      // DeviceN にプロセス版が混在していればその成分だけ渡す。純特色なら CMYK をノックアウト（0,0,0,0）
       const cmyk: [number, number, number, number] = [0, 0, 0, 0];
       spotNames.forEach((name, i) => {
         const val = color[i] ?? 0;
@@ -154,6 +201,7 @@ function renderProcessChannels(
   };
 
   const filterDev = new mupdf.Device({
+    ...createPassThroughCallbacks(drawDev),
     fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
       const mapped = mapProcessColor(colorspace, color);
       if (!mapped.skip) {
@@ -165,12 +213,6 @@ function renderProcessChannels(
       if (!mapped.skip) {
         drawDev.strokePath(path, stroke, ctm, mapped.cs, mapped.color, alpha);
       }
-    },
-    clipPath(path, evenOdd, ctm) {
-      drawDev.clipPath(path, evenOdd, ctm);
-    },
-    clipStrokePath(path, stroke, ctm) {
-      drawDev.clipStrokePath(path, stroke, ctm);
     },
     fillText(text, ctm, colorspace, color, alpha) {
       const mapped = mapProcessColor(colorspace, color);
@@ -184,12 +226,6 @@ function renderProcessChannels(
         drawDev.strokeText(text, stroke, ctm, mapped.cs, mapped.color, alpha);
       }
     },
-    clipText(text, ctm) {
-      drawDev.clipText(text, ctm);
-    },
-    clipStrokeText(text, stroke, ctm) {
-      drawDev.clipStrokeText(text, stroke, ctm);
-    },
     fillShade(shade, ctm, alpha) {
       drawDev.fillShade(shade, ctm, alpha);
     },
@@ -201,24 +237,6 @@ function renderProcessChannels(
       if (!mapped.skip) {
         drawDev.fillImageMask(image, ctm, mapped.cs, mapped.color, alpha);
       }
-    },
-    clipImageMask(image, ctm) {
-      drawDev.clipImageMask(image, ctm);
-    },
-    popClip() {
-      drawDev.popClip();
-    },
-    beginMask(bbox, luminosity, colorspace, color) {
-      drawDev.beginMask(bbox, luminosity, colorspace, color as Color);
-    },
-    endMask() {
-      drawDev.endMask();
-    },
-    beginGroup(bbox, colorspace, isolated, knockout, blendmode, alpha) {
-      drawDev.beginGroup(bbox, colorspace, isolated, knockout, blendmode, alpha);
-    },
-    endGroup() {
-      drawDev.endGroup();
     },
   });
 
@@ -253,13 +271,10 @@ function renderSingleSpotChannel(
 ): Uint8Array {
   const pixelCount = width * height;
   const channel = new Uint8Array(pixelCount);
-  const isSpecialLayer =
-    targetPlate.role === 'white' ||
-    targetPlate.role === 'varnish' ||
-    targetPlate.role === 'dieline';
+  const isSpecialLayer = isSpecialLayerPlateRole(targetPlate.role);
 
   const grayPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, width, height], false);
-  grayPm.clear(255); // 白 = インキ濃度 0%
+  grayPm.clear(255);
   const drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, grayPm);
 
   const mapSpotGray = (
@@ -270,18 +285,14 @@ function renderSingleSpotChannel(
     if (matched) {
       return { skip: false, grayValue: Math.max(0, Math.min(1, 1 - tint)) };
     }
-    if (isSpecialLayer) {
-      // 白版・ニス・抜き型は絵柄の上/下に独立層として存在するため、他オブジェクトでノックアウトしない
+    if (isSpecialLayer || isSpecialNonKnockoutSpot(spotNames, roleByName)) {
       return { skip: true, grayValue: 1 };
     }
-    if (isSpecialNonKnockoutSpot(spotNames, roleByName)) {
-      return { skip: true, grayValue: 1 };
-    }
-    // 絵柄特色の上にある他絵柄オブジェクトはノックアウト（白=濃度0%）
     return { skip: false, grayValue: 1 };
   };
 
   const filterDev = new mupdf.Device({
+    ...createPassThroughCallbacks(drawDev),
     fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
       const mapped = mapSpotGray(colorspace, color);
       if (!mapped.skip) {
@@ -300,12 +311,6 @@ function renderSingleSpotChannel(
           alpha,
         );
       }
-    },
-    clipPath(path, evenOdd, ctm) {
-      drawDev.clipPath(path, evenOdd, ctm);
-    },
-    clipStrokePath(path, stroke, ctm) {
-      drawDev.clipStrokePath(path, stroke, ctm);
     },
     fillText(text, ctm, colorspace, color, alpha) {
       const mapped = mapSpotGray(colorspace, color);
@@ -326,35 +331,22 @@ function renderSingleSpotChannel(
         );
       }
     },
-    clipText(text, ctm) {
-      drawDev.clipText(text, ctm);
-    },
-    clipStrokeText(text, stroke, ctm) {
-      drawDev.clipStrokeText(text, stroke, ctm);
+    fillImage(_image, ctm, alpha) {
+      if (isSpecialLayer) return;
+      // 絵柄特色の上に配置された画像は特色をノックアウト（白=濃度0%）する
+      const rectPath = new mupdf.Path();
+      try {
+        rectPath.rect(0, 0, 1, 1);
+        drawDev.fillPath(rectPath, false, ctm, mupdf.ColorSpace.DeviceGray, [1], alpha);
+      } finally {
+        rectPath.destroy();
+      }
     },
     fillImageMask(image, ctm, colorspace, color, alpha) {
       const mapped = mapSpotGray(colorspace, color);
       if (!mapped.skip) {
         drawDev.fillImageMask(image, ctm, mupdf.ColorSpace.DeviceGray, [mapped.grayValue], alpha);
       }
-    },
-    clipImageMask(image, ctm) {
-      drawDev.clipImageMask(image, ctm);
-    },
-    popClip() {
-      drawDev.popClip();
-    },
-    beginMask(bbox, luminosity, colorspace, color) {
-      drawDev.beginMask(bbox, luminosity, colorspace, color as Color);
-    },
-    endMask() {
-      drawDev.endMask();
-    },
-    beginGroup(bbox, colorspace, isolated, knockout, blendmode, alpha) {
-      drawDev.beginGroup(bbox, colorspace, isolated, knockout, blendmode, alpha);
-    },
-    endGroup() {
-      drawDev.endGroup();
     },
   });
 
@@ -389,23 +381,16 @@ export async function renderPageSeparations(
 
   const pdfDoc = openValidatedPdfDocument(bytes);
   try {
-    const pageCount = pdfDoc.countPages();
-    if (pageIndex < 0 || pageIndex >= pageCount) {
-      throw new PreflightError(
-        'INVALID_PAGE_INDEX',
-        `ページ番号が範囲外です（指定: ${pageIndex + 1}, 総ページ数: ${pageCount}）。`,
-        '存在するページ番号を指定してください。',
-      );
-    }
+    validatePageIndex(pageIndex, pdfDoc.countPages());
 
     const page = pdfDoc.loadPage(pageIndex);
     try {
-      const { effectiveDpi, scale, wasDownscaled, width, height } = computeRenderScale(
+      const { effectiveDpi, scale, wasDownscaled, width, height } = computePageRenderScale(
         page,
         targetDpi,
         maxTotalPixels,
       );
-      const scaleMatrix = mupdf.Matrix.scale(scale, scale);
+      const scaleMatrix = buildMediaOriginScaleMatrix(page, scale);
 
       const spotPlates = plates.filter((p) => p.kind === 'spot');
       const roleByName = new Map<string, PlateRole>(plates.map((p) => [p.name, p.role]));

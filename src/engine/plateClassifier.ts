@@ -26,6 +26,21 @@ export function isProcessPlateName(name: string): name is ProcessPlateName {
   return (PROCESS_PLATES as readonly string[]).includes(name);
 }
 
+/** 印刷対象版（抜き型・テクニカル版を除く）かどうか */
+export function isPrintablePlateRole(role: PlateRole): boolean {
+  return role !== 'dieline';
+}
+
+/** 絵柄版（総インキ量 TAC 計算対象: プロセス + 絵柄特色）かどうか */
+export function isArtworkPlateRole(role: PlateRole): boolean {
+  return role === 'process' || role === 'spot';
+}
+
+/** 絵柄の上/下に独立層として存在する特殊版（白版・ニス・抜き型）かどうか */
+export function isSpecialLayerPlateRole(role: PlateRole): boolean {
+  return role === 'white' || role === 'varnish' || role === 'dieline';
+}
+
 /**
  * CMYK (0..1) を簡易プレビュー用 RGB (0..255) へ変換する。
  */
@@ -43,9 +58,6 @@ export function cmykToPreviewRgb(c: number, m: number, y: number, k: number): [n
 
 /**
  * MuPDF の colorspace.getName() から Separation / DeviceN のインキ名配列を抽出する。
- * 例:
- * - "Separation(DeviceCMYK,PANTONE 485 C)" -> ["PANTONE 485 C"]
- * - "DeviceN(2,DeviceCMYK,Cyan,White)" -> ["Cyan", "White"]
  */
 export function parseSpotNamesFromColorSpaceName(csName: string): string[] {
   if (csName.startsWith('Separation(') && csName.endsWith(')')) {
@@ -61,7 +73,6 @@ export function parseSpotNamesFromColorSpaceName(csName: string): string[] {
   if (csName.startsWith('DeviceN(') && csName.endsWith(')')) {
     const inner = csName.slice('DeviceN('.length, -1);
     const parts = inner.split(',');
-    // DeviceN(count, altCsName, ink1, ink2, ...)
     if (parts.length >= 3) {
       return parts
         .slice(2)
@@ -73,12 +84,36 @@ export function parseSpotNamesFromColorSpaceName(csName: string): string[] {
   return [];
 }
 
-function matchesAnyKeyword(candidates: string[], keywords: string[]): boolean {
-  const normalizedCandidates = candidates.map((c) => c.toLowerCase());
-  return keywords.some((kw) => {
-    const k = kw.trim().toLowerCase();
-    if (!k) return false;
-    return normalizedCandidates.some((target) => target.includes(k));
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * キーワード一致判定:
+ * - ASCII 英数字のみのキーワード（die / cut / coat / white 等）は単語境界・記号区切り・CamelCase 境界で判定し、
+ *   "Biscuit" に "cut" が誤一致する等の誤分類を防ぐ。
+ * - 日本語を含むキーワードは部分一致で判定する。
+ */
+export function matchesAnyPlateKeyword(candidates: string[], keywords: string[]): boolean {
+  return keywords.some((rawKw) => {
+    const kw = rawKw.trim();
+    if (!kw) return false;
+
+    const isAsciiWord = /^[a-zA-Z0-9]+$/.test(kw);
+    if (isAsciiWord) {
+      // 区切り文字・キャメルケースを空白化してトークン境界を明確にする
+      const tokenRe = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(kw.toLowerCase())}(?:$|[^a-z0-9])`);
+      return candidates.some((candidate) => {
+        const spaced = candidate
+          .replace(/([a-z])([A-Z])/g, '$1 $2')
+          .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+          .toLowerCase();
+        return tokenRe.test(spaced);
+      });
+    }
+
+    const lowerKw = kw.toLowerCase();
+    return candidates.some((candidate) => candidate.toLowerCase().includes(lowerKw));
   });
 }
 
@@ -95,8 +130,7 @@ function classifyFromEskoType(
     return 'varnish';
   }
   if (t === 'opaque') {
-    // 印刷実務の PackEdge では opaque=白版（OpaqueWhite 等）が一般的。明示的に他色でない限り white 扱い
-    if (matchesAnyKeyword([name], keywordRules.white) || !/black|gold|silver|metallic/i.test(name)) {
+    if (matchesAnyPlateKeyword([name], keywordRules.white) || !/black|gold|silver|metallic/i.test(name)) {
       return 'white';
     }
     return 'spot';
@@ -116,6 +150,31 @@ export interface RawPlateRecord {
   previewRgb?: [number, number, number];
   layerNames: string[];
   usedOnPages: number[];
+}
+
+export function mergePlateRecord(
+  target: Map<string, RawPlateRecord>,
+  incoming: RawPlateRecord,
+): void {
+  const key = makePlateId(incoming.name, incoming.kind);
+  const existing = target.get(key);
+  if (existing) {
+    for (const p of incoming.usedOnPages) {
+      if (!existing.usedOnPages.includes(p)) existing.usedOnPages.push(p);
+    }
+    for (const l of incoming.layerNames) {
+      if (!existing.layerNames.includes(l)) existing.layerNames.push(l);
+    }
+    if (!existing.previewRgb && incoming.previewRgb) {
+      existing.previewRgb = incoming.previewRgb;
+    }
+  } else {
+    target.set(key, {
+      ...incoming,
+      layerNames: [...incoming.layerNames],
+      usedOnPages: [...incoming.usedOnPages],
+    });
+  }
 }
 
 /**
@@ -147,7 +206,7 @@ export function classifyPlate(
       kind: raw.kind,
       role: manualRole,
       classificationSource: 'manual',
-      previewRgb: defaultRgb,
+      previewRgb: manualRole === 'white' ? [245, 247, 250] : defaultRgb,
       eskoInkType: eskoEntry?.type,
       layerNames: raw.layerNames,
       usedOnPages: raw.usedOnPages,
@@ -163,7 +222,7 @@ export function classifyPlate(
         kind: raw.kind,
         role: eskoRole,
         classificationSource: 'esko-xmp',
-        previewRgb: defaultRgb,
+        previewRgb: eskoRole === 'white' ? [245, 247, 250] : defaultRgb,
         eskoInkType: eskoEntry.type,
         layerNames: raw.layerNames,
         usedOnPages: raw.usedOnPages,
@@ -189,13 +248,13 @@ export function classifyPlate(
   let role: PlateRole = 'spot';
   let classificationSource: PlateClassificationSource = 'spot-default';
 
-  if (matchesAnyKeyword(candidates, keywordRules.dieline)) {
+  if (matchesAnyPlateKeyword(candidates, keywordRules.dieline)) {
     role = 'dieline';
     classificationSource = 'keyword-rule';
-  } else if (matchesAnyKeyword(candidates, keywordRules.white)) {
+  } else if (matchesAnyPlateKeyword(candidates, keywordRules.white)) {
     role = 'white';
     classificationSource = 'keyword-rule';
-  } else if (matchesAnyKeyword(candidates, keywordRules.varnish)) {
+  } else if (matchesAnyPlateKeyword(candidates, keywordRules.varnish)) {
     role = 'varnish';
     classificationSource = 'keyword-rule';
   }
@@ -211,33 +270,4 @@ export function classifyPlate(
     layerNames: raw.layerNames,
     usedOnPages: raw.usedOnPages,
   };
-}
-
-/**
- * 既存の PlateInfo 一覧へ手動役割上書きを再適用する。
- */
-export function applyPlateRoleOverrides(
-  plates: PlateInfo[],
-  eskoInks: EskoInkEntry[],
-  keywordRules: PlateKeywordRules,
-  manualOverrides: PlateRoleOverrides,
-): PlateInfo[] {
-  const eskoMap = new Map<string, EskoInkEntry>();
-  for (const ink of eskoInks) {
-    eskoMap.set(ink.name.toLowerCase(), ink);
-  }
-  return plates.map((plate) =>
-    classifyPlate(
-      {
-        name: plate.name,
-        kind: plate.kind,
-        previewRgb: plate.previewRgb,
-        layerNames: plate.layerNames,
-        usedOnPages: plate.usedOnPages,
-      },
-      eskoMap,
-      keywordRules,
-      manualOverrides,
-    ),
-  );
 }

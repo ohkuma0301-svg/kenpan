@@ -1,6 +1,6 @@
 import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
 import { EskoInkEntry, extractEskoInksFromDocument } from './eskoXmp';
-import { RawPlateRecord, classifyPlate } from './plateClassifier';
+import { RawPlateRecord, classifyPlate, mergePlateRecord } from './plateClassifier';
 import {
   buildInspectionSummary,
   buildPlateCountIssues,
@@ -28,7 +28,6 @@ import { validateInspectionInput } from './validation';
 export * from './types';
 export { validateFileSize, validateInspectionInput } from './validation';
 export { parseEskoInksFromXmp } from './eskoXmp';
-export { applyPlateRoleOverrides } from './plateClassifier';
 export { buildInspectionSummary, reapplyPlateRoles } from './plateEvaluation';
 export { compositeSeparations, sampleSeparationsAt } from './separationComposite';
 export { renderPageSeparations } from './separationRenderer';
@@ -176,6 +175,42 @@ export function openValidatedPdfDocument(bytes: Uint8Array): PDFDocument {
   }
 }
 
+export function validatePageIndex(pageIndex: number, pageCount: number): void {
+  if (pageIndex < 0 || pageIndex >= pageCount) {
+    throw new PreflightError(
+      'INVALID_PAGE_INDEX',
+      `ページ番号が範囲外です（指定: ${pageIndex + 1}, 総ページ数: ${pageCount}）。`,
+      '存在するページ番号を指定してください。',
+    );
+  }
+}
+
+export function computePageRenderScale(
+  page: PDFPage,
+  targetDpi: number,
+  maxTotalPixels: number,
+): { effectiveDpi: number; scale: number; wasDownscaled: boolean; width: number; height: number } {
+  const mediaRect = page.getBounds('MediaBox');
+  const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
+  const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
+
+  const rawScale = targetDpi / 72;
+  const estimatedPixels = widthPt * rawScale * (heightPt * rawScale);
+
+  let effectiveDpi = targetDpi;
+  let wasDownscaled = false;
+  if (estimatedPixels > maxTotalPixels) {
+    const factor = Math.sqrt(maxTotalPixels / estimatedPixels);
+    effectiveDpi = Math.max(1, targetDpi * factor);
+    wasDownscaled = true;
+  }
+
+  const scale = effectiveDpi / 72;
+  const width = Math.max(1, Math.ceil(widthPt * scale));
+  const height = Math.max(1, Math.ceil(heightPt * scale));
+  return { effectiveDpi, scale, wasDownscaled, width, height };
+}
+
 function mergeRuleConfig(partial?: Partial<PreflightRuleConfig>): PreflightRuleConfig {
   if (!partial) return DEFAULT_RULE_CONFIG;
   return {
@@ -247,25 +282,8 @@ export async function inspectDocument(
         const structure = analyzePageStructure(page, geometry, ruleConfig);
         allIssues.push(...structure.issues);
 
-        for (const [key, rec] of structure.plateRecords.entries()) {
-          const existing = mergedRawPlates.get(key);
-          if (existing) {
-            for (const p of rec.usedOnPages) {
-              if (!existing.usedOnPages.includes(p)) existing.usedOnPages.push(p);
-            }
-            for (const l of rec.layerNames) {
-              if (!existing.layerNames.includes(l)) existing.layerNames.push(l);
-            }
-            if (!existing.previewRgb && rec.previewRgb) {
-              existing.previewRgb = rec.previewRgb;
-            }
-          } else {
-            mergedRawPlates.set(key, {
-              ...rec,
-              layerNames: [...rec.layerNames],
-              usedOnPages: [...rec.usedOnPages],
-            });
-          }
+        for (const rec of structure.plateRecords.values()) {
+          mergePlateRecord(mergedRawPlates, rec);
         }
       } finally {
         page.destroy();
@@ -278,7 +296,7 @@ export async function inspectDocument(
       ),
     );
 
-    const plateIssues = buildPlateCountIssues(classifiedPlates, ruleConfig);
+    const plateIssues = buildPlateCountIssues(classifiedPlates, pageCount, ruleConfig);
     const issues = [...allIssues, ...plateIssues];
     const summary = buildInspectionSummary(issues, classifiedPlates);
 
@@ -317,33 +335,15 @@ export async function renderDocumentPage(
 
   const pdfDoc = openValidatedPdfDocument(bytes);
   try {
-    const pageCount = pdfDoc.countPages();
-    if (pageIndex < 0 || pageIndex >= pageCount) {
-      throw new PreflightError(
-        'INVALID_PAGE_INDEX',
-        `ページ番号が範囲外です（指定: ${pageIndex + 1}, 総ページ数: ${pageCount}）。`,
-        '存在するページ番号を指定してください。',
-      );
-    }
+    validatePageIndex(pageIndex, pdfDoc.countPages());
 
     const page = pdfDoc.loadPage(pageIndex);
     try {
-      const mediaRect = page.getBounds('MediaBox');
-      const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
-      const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
-
-      const rawScale = targetDpi / 72;
-      const estimatedPixels = widthPt * rawScale * (heightPt * rawScale);
-
-      let effectiveDpi = targetDpi;
-      let wasDownscaled = false;
-      if (estimatedPixels > maxTotalPixels) {
-        const factor = Math.sqrt(maxTotalPixels / estimatedPixels);
-        effectiveDpi = Math.max(1, targetDpi * factor);
-        wasDownscaled = true;
-      }
-
-      const scale = effectiveDpi / 72;
+      const { effectiveDpi, scale, wasDownscaled } = computePageRenderScale(
+        page,
+        targetDpi,
+        maxTotalPixels,
+      );
       const matrix = mupdf.Matrix.scale(scale, scale);
       const pixmap = page.toPixmap(
         matrix,

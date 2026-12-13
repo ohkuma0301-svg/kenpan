@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { classifyPlate } from '../../engine/plateClassifier';
 import {
+  DEFAULT_PLATE_KEYWORD_RULES,
   compositeSeparations,
   inspectDocument,
   reapplyPlateRoles,
@@ -65,6 +67,23 @@ describe('チケット 03: 特殊版 3 段識別・分版レンダリング・�
         role: 'spot',
         classificationSource: 'spot-default',
       });
+    });
+
+    it('英語キーワードは単語境界で判定し Biscuit 等を抜き型へ誤分類しない・レイヤー名からも分類できる', () => {
+      const biscuit = classifyPlate(
+        { name: 'PANTONE Biscuit', kind: 'spot', layerNames: [], usedOnPages: [1] },
+        new Map(),
+        DEFAULT_PLATE_KEYWORD_RULES,
+      );
+      expect(biscuit.role).toBe('spot');
+
+      const fromLayer = classifyPlate(
+        { name: 'CustomSpot01', kind: 'spot', layerNames: ['抜型レイヤー'], usedOnPages: [1] },
+        new Map(),
+        DEFAULT_PLATE_KEYWORD_RULES,
+      );
+      expect(fromLayer.role).toBe('dieline');
+      expect(fromLayer.classificationSource).toBe('keyword-rule');
     });
 
     it('手動で版の役割を「抜き型（印刷対象外）」へ変更すると版数超過判定が即座に再評価される', async () => {

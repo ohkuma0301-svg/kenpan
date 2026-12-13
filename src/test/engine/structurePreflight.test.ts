@@ -4,6 +4,7 @@ import {
   createCleanCmykPdf,
   createStructureIssuesPdf,
 } from '../fixtures/preflightFixtures';
+import { createSyntheticPdf } from '../fixtures/syntheticPdf';
 
 describe('チケット 02: 基本構造プリフライト検査（検版エンジンシーム）', () => {
   it('塗り足し不足・未アウトライン極小文字・低解像度画像・RGB/Lab 混在・版数超過をすべて座標付きで検出する', async () => {
@@ -41,9 +42,19 @@ describe('チケット 02: 基本構造プリフライト検査（検版エン�
     expect(result.plates.length).toBe(9);
     expect(ruleIds).toContain('plate-count-exceeded');
     expect(result.summary.errorCount + result.summary.warningCount).toBeGreaterThan(0);
+    expect(result.summary.okCount).toBe(0);
   });
 
-  it('正常なクリーン CMYK PDF（塗り足し 3mm・高解像度画像・アウトライン済み・4 版以下）は NG/警告ゼロになる', async () => {
+  it('BleedBox が未設定の PDF は bleed-missing 警告を出し、問題のない他カテゴリは OK として集計される', async () => {
+    const bytes = await createSyntheticPdf([{ mediaWidthMm: 100, mediaHeightMm: 100 }]);
+    const result = await inspectDocument({ fileName: 'no-bleed.pdf', bytes });
+
+    expect(result.issues.some((i) => i.ruleId === 'bleed-missing')).toBe(true);
+    expect(result.summary.okCount).toBeGreaterThan(0);
+    expect(result.summary.passedChecks.some((c) => c.category === 'font')).toBe(true);
+  });
+
+  it('正常なクリーン CMYK PDF（塗り足し 3mm・高解像度画像・アウトライン済み・4 版以下）は NG/警告ゼロかつ全 5 カテゴリ OK になる', async () => {
     const bytes = createCleanCmykPdf();
     const result = await inspectDocument({ fileName: 'clean-cmyk.pdf', bytes });
 
@@ -51,6 +62,8 @@ describe('チケット 02: 基本構造プリフライト検査（検版エン�
     expect(result.issues.filter((i) => i.severity === 'warning')).toHaveLength(0);
     expect(result.summary.errorCount).toBe(0);
     expect(result.summary.warningCount).toBe(0);
+    expect(result.summary.okCount).toBe(5);
+    expect(result.summary.status).toBe('ok');
     expect(result.plates.length).toBeGreaterThanOrEqual(2);
     expect(result.plates.length).toBeLessThanOrEqual(4);
   });
