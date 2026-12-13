@@ -1,24 +1,39 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Crosshair,
   FileUp,
   Loader2,
   Maximize2,
+  Pipette,
   RotateCcw,
   SquareDashed,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { compositeSeparations, sampleSeparationsAt } from '../engine/separationComposite';
 import {
+  EyedropperSample,
   InspectionProgress,
   PageGeometry,
+  PageSeparationData,
+  PlateInfo,
   PreflightError,
+  PreflightIssue,
   RenderedPageImage,
+  WhiteDisplayMode,
 } from '../engine/types';
 
 interface PreviewCanvasProps {
   pageGeometry: PageGeometry | null;
   renderedPage: RenderedPageImage | null;
+  separations: PageSeparationData | null;
+  plates: PlateInfo[];
+  visiblePlateIds: ReadonlySet<string>;
+  whiteDisplayMode: WhiteDisplayMode;
+  pageIssues: PreflightIssue[];
+  selectedIssue: PreflightIssue | null;
+  focusRequestSeq: number;
   isLoading: boolean;
   progress: InspectionProgress | null;
   error: PreflightError | null;
@@ -56,6 +71,13 @@ function createCenteredViewport(
 export function PreviewCanvas({
   pageGeometry,
   renderedPage,
+  separations,
+  plates,
+  visiblePlateIds,
+  whiteDisplayMode,
+  pageIssues,
+  selectedIssue,
+  focusRequestSeq,
   isLoading,
   progress,
   error,
@@ -70,69 +92,151 @@ export function PreviewCanvas({
   const [isDragOver, setIsDragOver] = useState(false);
   const [showTrimBox, setShowTrimBox] = useState(true);
   const [showBleedBox, setShowBleedBox] = useState(true);
+  const [showIssueMarkers, setShowIssueMarkers] = useState(true);
+  const [eyedropper, setEyedropper] = useState<{
+    sample: EyedropperSample;
+    xMm: number;
+    yMm: number;
+  } | null>(null);
 
   const dragStartRef = useRef({ x: 0, y: 0, originX: 0, originY: 0 });
 
+  // 分版フィルタまたは白版強調モードが有効な場合は分版チャンネルからリアルタイム合成する
+  const useSeparationComposite = useMemo(() => {
+    if (!separations || plates.length === 0) return false;
+    const allVisible = plates.every((p) => visiblePlateIds.has(p.id));
+    return !allVisible || whiteDisplayMode !== 'normal';
+  }, [separations, plates, visiblePlateIds, whiteDisplayMode]);
+
+  const activePixels = useMemo<{
+    width: number;
+    height: number;
+    effectiveDpi: number;
+    rgba: Uint8ClampedArray;
+  } | null>(() => {
+    if (useSeparationComposite && separations) {
+      return {
+        width: separations.width,
+        height: separations.height,
+        effectiveDpi: separations.effectiveDpi,
+        rgba: compositeSeparations(separations, plates, {
+          visiblePlateIds,
+          whiteDisplayMode,
+        }),
+      };
+    }
+    if (renderedPage) {
+      return {
+        width: renderedPage.width,
+        height: renderedPage.height,
+        effectiveDpi: renderedPage.effectiveDpi,
+        rgba: renderedPage.rgba,
+      };
+    }
+    return null;
+  }, [useSeparationComposite, separations, plates, visiblePlateIds, whiteDisplayMode, renderedPage]);
+
   const fitToViewport = useCallback(() => {
     const container = containerRef.current;
-    if (!container || !renderedPage) return;
+    if (!container || !activePixels) return;
 
     const padding = 48;
     const availW = Math.max(100, container.clientWidth - padding * 2);
     const availH = Math.max(100, container.clientHeight - padding * 2);
-    const fitScale = Math.min(availW / renderedPage.width, availH / renderedPage.height, 2);
+    const fitScale = Math.min(availW / activePixels.width, availH / activePixels.height, 2);
 
     setViewport(
       createCenteredViewport(
         container.clientWidth,
         container.clientHeight,
-        renderedPage.width,
-        renderedPage.height,
+        activePixels.width,
+        activePixels.height,
         fitScale,
       ),
     );
-  }, [renderedPage]);
+  }, [activePixels]);
 
   const setActualSize = useCallback(() => {
     const container = containerRef.current;
-    if (!container || !renderedPage) return;
+    if (!container || !activePixels) return;
 
-    // CSS 96dpi 相当の原寸 100% 表示
     setViewport(
       createCenteredViewport(
         container.clientWidth,
         container.clientHeight,
-        renderedPage.width,
-        renderedPage.height,
-        96 / renderedPage.effectiveDpi,
+        activePixels.width,
+        activePixels.height,
+        96 / activePixels.effectiveDpi,
       ),
     );
-  }, [renderedPage]);
+  }, [activePixels]);
 
-  // レンダリング済みピクセルを HTML Canvas へ転送
+  // キャンバス描画
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !renderedPage) return;
+    if (!canvas || !activePixels) return;
 
-    canvas.width = renderedPage.width;
-    canvas.height = renderedPage.height;
+    canvas.width = activePixels.width;
+    canvas.height = activePixels.height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     const imageData = new ImageData(
-      new Uint8ClampedArray(renderedPage.rgba),
-      renderedPage.width,
-      renderedPage.height,
+      new Uint8ClampedArray(activePixels.rgba),
+      activePixels.width,
+      activePixels.height,
     );
     ctx.putImageData(imageData, 0, 0);
-  }, [renderedPage]);
+  }, [activePixels]);
 
-  // ページ読み込み完了時に全体フィット
+  // 新規ページ読み込み完了時に全体フィット
   useEffect(() => {
     if (renderedPage) {
       fitToViewport();
+      setEyedropper(null);
     }
-  }, [renderedPage, fitToViewport]);
+    // renderedPage の切替時のみフィットさせる（分版 ON/OFF ではズーム位置を保持）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renderedPage]);
+
+  // MediaBox 基準の pt → レンダリング px 変換倍率
+  const mediaWidthPt = pageGeometry
+    ? Math.max(1, pageGeometry.mediaBoxPt.x1 - pageGeometry.mediaBoxPt.x0)
+    : 1;
+  const mediaHeightPt = pageGeometry
+    ? Math.max(1, pageGeometry.mediaBoxPt.y1 - pageGeometry.mediaBoxPt.y0)
+    : 1;
+  const ptToPxX = activePixels ? activePixels.width / mediaWidthPt : 1;
+  const ptToPxY = activePixels ? activePixels.height / mediaHeightPt : 1;
+
+  // 右ペインの指摘クリック時に該当座標へ自動ズーム＆中央配置
+  useEffect(() => {
+    if (focusRequestSeq === 0 || !selectedIssue?.bboxPt || !activePixels) return;
+    if (pageGeometry && selectedIssue.pageNumber !== pageGeometry.pageNumber) return;
+
+    const container = containerRef.current;
+    if (!container) return;
+
+    const box = selectedIssue.bboxPt;
+    const boxW = Math.max(16, (box.x1 - box.x0) * ptToPxX);
+    const boxH = Math.max(16, (box.y1 - box.y0) * ptToPxY);
+    const centerX = ((box.x0 + box.x1) / 2) * ptToPxX;
+    const centerY = ((box.y0 + box.y1) / 2) * ptToPxY;
+
+    const targetScale = clampScale(
+      Math.min(
+        (container.clientWidth * 0.42) / boxW,
+        (container.clientHeight * 0.42) / boxH,
+        3.5,
+      ),
+    );
+
+    setViewport({
+      scale: targetScale,
+      x: container.clientWidth / 2 - centerX * targetScale,
+      y: container.clientHeight / 2 - centerY * targetScale,
+    });
+  }, [focusRequestSeq, selectedIssue, activePixels, pageGeometry, ptToPxX, ptToPxY]);
 
   const zoomAtPoint = useCallback(
     (factor: number, clientX?: number, clientY?: number) => {
@@ -156,10 +260,9 @@ export function PreviewCanvas({
     [],
   );
 
-  // React の onWheel はパッシブ登録されるため、preventDefault が確実に効くようネイティブリスナーで登録する
   useEffect(() => {
     const container = containerRef.current;
-    if (!container || !renderedPage) return;
+    if (!container || !activePixels) return;
 
     const handleNativeWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -171,10 +274,32 @@ export function PreviewCanvas({
     return () => {
       container.removeEventListener('wheel', handleNativeWheel);
     };
-  }, [renderedPage, zoomAtPoint]);
+  }, [activePixels, zoomAtPoint]);
+
+  const updateEyedropper = (clientX: number, clientY: number) => {
+    if (!separations || !activePixels || plates.length === 0) return;
+    const container = containerRef.current;
+    if (!container) return;
+
+    const rect = container.getBoundingClientRect();
+    const localX = (clientX - rect.left - viewport.x) / viewport.scale;
+    const localY = (clientY - rect.top - viewport.y) / viewport.scale;
+
+    if (localX < 0 || localY < 0 || localX >= activePixels.width || localY >= activePixels.height) {
+      setEyedropper(null);
+      return;
+    }
+
+    const sepX = (localX / activePixels.width) * separations.width;
+    const sepY = (localY / activePixels.height) * separations.height;
+    const sample = sampleSeparationsAt(separations, plates, sepX, sepY);
+    const xMm = (localX / activePixels.effectiveDpi) * 25.4;
+    const yMm = (localY / activePixels.effectiveDpi) * 25.4;
+    setEyedropper({ sample, xMm, yMm });
+  };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!renderedPage || e.button !== 0) return;
+    if (!activePixels || e.button !== 0) return;
     setIsDragging(true);
     dragStartRef.current = {
       x: e.clientX,
@@ -185,18 +310,26 @@ export function PreviewCanvas({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!isDragging) return;
-    const dx = e.clientX - dragStartRef.current.x;
-    const dy = e.clientY - dragStartRef.current.y;
-    setViewport((prev) => ({
-      ...prev,
-      x: dragStartRef.current.originX + dx,
-      y: dragStartRef.current.originY + dy,
-    }));
+    if (isDragging) {
+      const dx = e.clientX - dragStartRef.current.x;
+      const dy = e.clientY - dragStartRef.current.y;
+      setViewport((prev) => ({
+        ...prev,
+        x: dragStartRef.current.originX + dx,
+        y: dragStartRef.current.originY + dy,
+      }));
+      return;
+    }
+    updateEyedropper(e.clientX, e.clientY);
   };
 
   const handleMouseUp = () => {
     setIsDragging(false);
+  };
+
+  const handleMouseLeave = () => {
+    setIsDragging(false);
+    setEyedropper(null);
   };
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
@@ -233,19 +366,9 @@ export function PreviewCanvas({
     }
   };
 
-  const displayZoomPercent = renderedPage
-    ? Math.round(viewport.scale * (renderedPage.effectiveDpi / 96) * 100)
+  const displayZoomPercent = activePixels
+    ? Math.round(viewport.scale * (activePixels.effectiveDpi / 96) * 100)
     : 100;
-
-  // MediaBox 基準の pt → レンダリング px 変換倍率
-  const mediaWidthPt = pageGeometry
-    ? Math.max(1, pageGeometry.mediaBoxPt.x1 - pageGeometry.mediaBoxPt.x0)
-    : 1;
-  const mediaHeightPt = pageGeometry
-    ? Math.max(1, pageGeometry.mediaBoxPt.y1 - pageGeometry.mediaBoxPt.y0)
-    : 1;
-  const ptToPxX = renderedPage ? renderedPage.width / mediaWidthPt : 1;
-  const ptToPxY = renderedPage ? renderedPage.height / mediaHeightPt : 1;
 
   return (
     <main
@@ -260,19 +383,19 @@ export function PreviewCanvas({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={() => zoomAtPoint(1 / 1.25)}
             className="inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-800 p-1 text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
             title="縮小"
           >
             <ZoomOut className="h-3.5 w-3.5" />
           </button>
-          <span className="w-14 text-center font-mono text-[11px] text-slate-300">
+          <span className="w-12 text-center font-mono text-[11px] text-slate-300">
             {displayZoomPercent}%
           </span>
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={() => zoomAtPoint(1.25)}
             className="inline-flex cursor-pointer items-center rounded border border-slate-700 bg-slate-800 p-1 text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
             title="拡大"
@@ -284,53 +407,65 @@ export function PreviewCanvas({
 
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={fitToViewport}
             className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-            title="画面全体に合わせる"
           >
             <Maximize2 className="h-3 w-3" />
-            <span>全体表示</span>
+            <span>全体</span>
           </button>
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={setActualSize}
             className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
-            title="原寸 100% で表示"
           >
             <RotateCcw className="h-3 w-3" />
-            <span>原寸 100%</span>
+            <span>100%</span>
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={() => setShowTrimBox((v) => !v)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
               showTrimBox
                 ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
                 : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
             <span className="h-2 w-2 rounded-full bg-cyan-400" />
-            <span>TrimBox（仕上がり）</span>
+            <span>TrimBox</span>
           </button>
 
           <button
             type="button"
-            disabled={!renderedPage}
+            disabled={!activePixels}
             onClick={() => setShowBleedBox((v) => !v)}
-            className={`inline-flex cursor-pointer items-center gap-1.5 rounded border px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+            className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
               showBleedBox
                 ? 'border-pink-500/60 bg-pink-500/15 text-pink-200'
                 : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
             }`}
           >
             <SquareDashed className="h-3 w-3 text-pink-400" />
-            <span>BleedBox（塗り足し）</span>
+            <span>BleedBox</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!activePixels}
+            onClick={() => setShowIssueMarkers((v) => !v)}
+            className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              showIssueMarkers
+                ? 'border-rose-500/60 bg-rose-500/15 text-rose-200'
+                : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Crosshair className="h-3 w-3 text-rose-400" />
+            <span>指摘枠</span>
           </button>
         </div>
       </div>
@@ -358,13 +493,12 @@ export function PreviewCanvas({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
-        onMouseLeave={handleMouseUp}
+        onMouseLeave={handleMouseLeave}
         className={`relative flex-1 overflow-hidden ${
-          renderedPage ? (isDragging ? 'cursor-grabbing' : 'cursor-grab') : ''
+          activePixels ? (isDragging ? 'cursor-grabbing' : 'cursor-crosshair') : ''
         }`}
       >
-        {/* 空状態のドロップゾーン */}
-        {!renderedPage && !isLoading && (
+        {!activePixels && !isLoading && (
           <div className="flex h-full items-center justify-center p-6">
             <div className="w-full max-w-lg rounded-2xl border-2 border-dashed border-slate-700 bg-slate-900/50 p-8 text-center transition hover:border-sky-500/50">
               <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
@@ -386,14 +520,13 @@ export function PreviewCanvas({
           </div>
         )}
 
-        {/* レンダリング済みキャンバス + TrimBox / BleedBox 枠線オーバーレイ */}
-        {renderedPage && pageGeometry && (
+        {activePixels && pageGeometry && (
           <div
             style={{
               transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.scale})`,
               transformOrigin: '0 0',
-              width: renderedPage.width,
-              height: renderedPage.height,
+              width: activePixels.width,
+              height: activePixels.height,
             }}
             className="relative bg-white shadow-2xl ring-1 ring-slate-700"
           >
@@ -405,7 +538,7 @@ export function PreviewCanvas({
 
             <svg
               className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-              viewBox={`0 0 ${renderedPage.width} ${renderedPage.height}`}
+              viewBox={`0 0 ${activePixels.width} ${activePixels.height}`}
             >
               {showBleedBox && pageGeometry.hasBleedBox && (
                 <rect
@@ -431,23 +564,97 @@ export function PreviewCanvas({
                   strokeWidth={1.5 / viewport.scale}
                 />
               )}
+
+              {/* 指摘箇所ハイライト */}
+              {showIssueMarkers &&
+                pageIssues.map((issue) => {
+                  if (!issue.bboxPt) return null;
+                  const isSelected = selectedIssue?.id === issue.id;
+                  const x = issue.bboxPt.x0 * ptToPxX;
+                  const y = issue.bboxPt.y0 * ptToPxY;
+                  const w = Math.max(8 / viewport.scale, (issue.bboxPt.x1 - issue.bboxPt.x0) * ptToPxX);
+                  const h = Math.max(8 / viewport.scale, (issue.bboxPt.y1 - issue.bboxPt.y0) * ptToPxY);
+                  const strokeColor = issue.severity === 'error' ? '#f43f5e' : '#f59e0b';
+                  const fillColor =
+                    issue.severity === 'error'
+                      ? isSelected
+                        ? 'rgba(244, 63, 94, 0.25)'
+                        : 'rgba(244, 63, 94, 0.08)'
+                      : isSelected
+                        ? 'rgba(245, 158, 11, 0.25)'
+                        : 'rgba(245, 158, 11, 0.08)';
+
+                  return (
+                    <rect
+                      key={issue.id}
+                      x={x}
+                      y={y}
+                      width={w}
+                      height={h}
+                      fill={fillColor}
+                      stroke={strokeColor}
+                      strokeWidth={(isSelected ? 3 : 1.5) / viewport.scale}
+                    />
+                  );
+                })}
             </svg>
           </div>
         )}
 
-        {/* ドラッグオーバー時のハイライト */}
-        {isDragOver && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-sky-950/60 backdrop-blur-[1px]">
-            <div className="rounded-xl border-2 border-dashed border-sky-400 bg-slate-900/90 px-8 py-6 text-center shadow-xl">
-              <FileUp className="mx-auto mb-2 h-8 w-8 text-sky-400" />
-              <p className="text-sm font-semibold text-sky-100">
-                ここにドロップして検版を開始
-              </p>
+        {/* リアルタイムスポイト HUD */}
+        {eyedropper && !isLoading && (
+          <div className="pointer-events-none absolute right-3 bottom-3 z-20 w-56 rounded-lg border border-slate-700/90 bg-slate-900/95 p-2.5 text-[11px] shadow-2xl backdrop-blur-sm">
+            <div className="mb-1.5 flex items-center justify-between border-b border-slate-800 pb-1">
+              <div className="flex items-center gap-1 font-semibold text-slate-200">
+                <Pipette className="h-3 w-3 text-sky-400" />
+                <span>スポイト</span>
+              </div>
+              <span className="font-mono text-[10px] text-slate-400">
+                {eyedropper.xMm.toFixed(1)}, {eyedropper.yMm.toFixed(1)} mm
+              </span>
+            </div>
+
+            <div className="mb-2 flex items-center justify-between rounded bg-slate-950/90 px-2 py-1">
+              <span className="text-[10px] text-slate-400">総インキ量 (TAC)</span>
+              <span
+                className={`font-mono text-xs font-bold ${
+                  eyedropper.sample.tacPercent > 300 ? 'text-rose-400' : 'text-emerald-300'
+                }`}
+              >
+                {eyedropper.sample.tacPercent.toFixed(1)}%
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              {eyedropper.sample.plates.map((p) => (
+                <div key={p.plateId} className="flex items-center justify-between gap-2 text-[10px]">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className="h-2.5 w-2.5 shrink-0 rounded-sm ring-1 ring-slate-600"
+                      style={{
+                        backgroundColor: `rgb(${p.previewRgb[0]}, ${p.previewRgb[1]}, ${p.previewRgb[2]})`,
+                      }}
+                    />
+                    <span className="truncate text-slate-300">{p.name}</span>
+                  </div>
+                  <span className="shrink-0 font-mono text-slate-100">
+                    {p.percent.toFixed(1)}%
+                  </span>
+                </div>
+              ))}
             </div>
           </div>
         )}
 
-        {/* 読み込み・解析中オーバーレイ */}
+        {isDragOver && (
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-sky-950/60 backdrop-blur-[1px]">
+            <div className="rounded-xl border-2 border-dashed border-sky-400 bg-slate-900/90 px-8 py-6 text-center shadow-xl">
+              <FileUp className="mx-auto mb-2 h-8 w-8 text-sky-400" />
+              <p className="text-sm font-semibold text-sky-100">ここにドロップして検版を開始</p>
+            </div>
+          </div>
+        )}
+
         {isLoading && (
           <div className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-[2px]">
             <div className="w-80 rounded-xl border border-slate-700 bg-slate-900 p-5 shadow-2xl">

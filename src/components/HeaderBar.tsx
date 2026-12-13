@@ -1,10 +1,13 @@
 import { useRef } from 'react';
-import { FileUp, Layers, ShieldCheck, Trash2 } from 'lucide-react';
+import { FileUp, Layers, ShieldCheck, Trash2, Type } from 'lucide-react';
 import { DocumentInspectionResult } from '../engine/types';
+import { TextUnitMode } from './RightInspector';
 
 interface HeaderBarProps {
   document: DocumentInspectionResult | null;
   isLoading: boolean;
+  textUnitMode: TextUnitMode;
+  onToggleTextUnitMode: () => void;
   onSelectFile: (file: File) => void;
   onClearDocument: () => void;
 }
@@ -22,6 +25,8 @@ function formatFileSize(bytes: number): string {
 export function HeaderBar({
   document,
   isLoading,
+  textUnitMode,
+  onToggleTextUnitMode,
   onSelectFile,
   onClearDocument,
 }: HeaderBarProps) {
@@ -43,9 +48,7 @@ export function HeaderBar({
             <Layers className="h-4 w-4" />
           </div>
           <div>
-            <h1 className="text-sm font-semibold tracking-tight text-slate-100">
-              Kenpan
-            </h1>
+            <h1 className="text-sm font-semibold tracking-tight text-slate-100">Kenpan</h1>
             <p className="text-[11px] text-slate-400">
               パッケージ印刷適性チェック（グラビア・フレキソ・オフセット）
             </p>
@@ -63,16 +66,26 @@ export function HeaderBar({
         </div>
       </div>
 
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-2">
         {document && (
-          <div className="hidden items-center gap-2 rounded-md border border-slate-700/80 bg-slate-800/70 px-3 py-1 text-xs text-slate-200 sm:flex">
-            <span className="max-w-[220px] truncate font-medium" title={document.fileName}>
+          <div className="hidden items-center gap-2 rounded-md border border-slate-700/80 bg-slate-800/70 px-3 py-1 text-xs text-slate-200 xl:flex">
+            <span className="max-w-[200px] truncate font-medium" title={document.fileName}>
               {document.fileName}
             </span>
             <span className="text-slate-500">|</span>
             <span className="text-slate-400">{formatFileSize(document.fileSizeBytes)}</span>
           </div>
         )}
+
+        <button
+          type="button"
+          onClick={onToggleTextUnitMode}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
+          title="文字サイズ表示単位（pt / Q［級］併記）を切り替えます"
+        >
+          <Type className="h-3.5 w-3.5 text-sky-400" />
+          <span>{textUnitMode === 'pt-q' ? 'pt + Q' : 'pt'}</span>
+        </button>
 
         <input
           ref={inputRef}

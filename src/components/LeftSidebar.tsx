@@ -1,12 +1,25 @@
-import { ChevronLeft, ChevronRight, FileText, Layers, Ruler } from 'lucide-react';
-import { DocumentInspectionResult, RenderedPageImage } from '../engine/types';
+import { ChevronLeft, ChevronRight, FileText, Ruler } from 'lucide-react';
+import {
+  DocumentInspectionResult,
+  PlateRole,
+  RenderedPageImage,
+  WhiteDisplayMode,
+} from '../engine/types';
+import { SeparationPanel } from './SeparationPanel';
 
 interface LeftSidebarProps {
   document: DocumentInspectionResult | null;
   activePageIndex: number;
   renderedPage: RenderedPageImage | null;
   isLoading: boolean;
+  visiblePlateIds: ReadonlySet<string>;
+  whiteDisplayMode: WhiteDisplayMode;
   onChangePage: (pageIndex: number) => void;
+  onTogglePlate: (plateId: string) => void;
+  onSetAllVisible: () => void;
+  onSetArtworkOnly: () => void;
+  onChangePlateRole: (plateId: string, role: PlateRole) => void;
+  onChangeWhiteDisplayMode: (mode: WhiteDisplayMode) => void;
 }
 
 function formatMm(value: number): string {
@@ -22,12 +35,19 @@ export function LeftSidebar({
   activePageIndex,
   renderedPage,
   isLoading,
+  visiblePlateIds,
+  whiteDisplayMode,
   onChangePage,
+  onTogglePlate,
+  onSetAllVisible,
+  onSetArtworkOnly,
+  onChangePlateRole,
+  onChangeWhiteDisplayMode,
 }: LeftSidebarProps) {
   const activePage = document?.pages[activePageIndex] ?? null;
 
   return (
-    <aside className="flex w-72 shrink-0 flex-col border-r border-slate-800 bg-slate-900/90">
+    <aside className="flex w-76 shrink-0 flex-col border-r border-slate-800 bg-slate-900/90">
       <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
         <section className="space-y-2.5">
           <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
@@ -37,11 +57,11 @@ export function LeftSidebar({
 
           {!document ? (
             <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs leading-relaxed text-slate-400">
-              PDF または PDF 互換 <code className="text-slate-300">.ai</code> ファイルを投入すると、ページ数・仕上がりサイズ・塗り足し情報が表示されます。
+              PDF または PDF 互換 <code className="text-slate-300">.ai</code> ファイルを投入すると、ページ数・仕上がりサイズ・塗り足し・分版情報が表示されます。
             </div>
           ) : (
             <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
-              <dl className="space-y-2">
+              <dl className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-400">形式</dt>
                   <dd className="font-medium text-slate-200">
@@ -105,7 +125,7 @@ export function LeftSidebar({
               <span>ページ {activePage.pageNumber} 寸法・ボックス</span>
             </div>
 
-            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
               <div>
                 <div className="mb-1 flex items-center justify-between">
                   <span className="font-medium text-cyan-300">仕上がり（TrimBox）</span>
@@ -116,7 +136,7 @@ export function LeftSidebar({
                         : 'bg-amber-500/15 text-amber-300'
                     }`}
                   >
-                    {activePage.hasTrimBox ? '設定あり' : '未設定 (MediaBox)'}
+                    {activePage.hasTrimBox ? '設定あり' : '未設定'}
                   </span>
                 </div>
                 <p className="font-mono text-sm font-semibold text-slate-100">
@@ -124,7 +144,7 @@ export function LeftSidebar({
                 </p>
               </div>
 
-              <div className="border-t border-slate-800 pt-2.5">
+              <div className="border-t border-slate-800 pt-2">
                 <div className="mb-1 flex items-center justify-between">
                   <span className="font-medium text-pink-300">塗り足し（BleedBox）</span>
                   <span
@@ -137,7 +157,7 @@ export function LeftSidebar({
                     {activePage.hasBleedBox ? '設定あり' : '未設定'}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px] text-slate-300">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-300">
                   <span>上: {formatMm(activePage.bleedMarginsMm.top)}</span>
                   <span>下: {formatMm(activePage.bleedMarginsMm.bottom)}</span>
                   <span>左: {formatMm(activePage.bleedMarginsMm.left)}</span>
@@ -145,15 +165,15 @@ export function LeftSidebar({
                 </div>
               </div>
 
-              <div className="border-t border-slate-800 pt-2.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-slate-400">MediaBox（用紙全体）</span>
+              <div className="border-t border-slate-800 pt-2 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-400">MediaBox</span>
                   <span className="font-mono text-slate-300">
                     {formatMm(activePage.mediaSizeMm.width)} × {formatMm(activePage.mediaSizeMm.height)}
                   </span>
                 </div>
                 {renderedPage && (
-                  <div className="mt-1.5 flex items-center justify-between text-[11px]">
+                  <div className="mt-1 flex items-center justify-between">
                     <span className="text-slate-400">表示解像度</span>
                     <span className="font-mono text-slate-300">
                       {Math.round(renderedPage.effectiveDpi)} dpi
@@ -166,15 +186,16 @@ export function LeftSidebar({
           </section>
         )}
 
-        <section className="space-y-2">
-          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-            <Layers className="h-3.5 w-3.5 text-slate-500" />
-            <span>分版・ナビゲーション</span>
-          </div>
-          <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 p-3 text-[11px] leading-relaxed text-slate-500">
-            分版 ON/OFF・白版擬似カラー・スポイト表示・ページサムネイル一覧は後続チケットで順次追加されます。
-          </div>
-        </section>
+        <SeparationPanel
+          plates={document?.plates ?? []}
+          visiblePlateIds={visiblePlateIds}
+          whiteDisplayMode={whiteDisplayMode}
+          onTogglePlate={onTogglePlate}
+          onSetAllVisible={onSetAllVisible}
+          onSetArtworkOnly={onSetArtworkOnly}
+          onChangePlateRole={onChangePlateRole}
+          onChangeWhiteDisplayMode={onChangeWhiteDisplayMode}
+        />
       </div>
     </aside>
   );

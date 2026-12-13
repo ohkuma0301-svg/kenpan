@@ -28,11 +28,110 @@ export class PreflightError extends Error {
   }
 }
 
+export type PlateRole = 'process' | 'spot' | 'white' | 'varnish' | 'dieline';
+
+export type PlateClassificationSource =
+  | 'manual'
+  | 'esko-xmp'
+  | 'keyword-rule'
+  | 'process-default'
+  | 'spot-default';
+
+export interface PlateInfo {
+  id: string;
+  name: string;
+  kind: 'process' | 'spot';
+  role: PlateRole;
+  classificationSource: PlateClassificationSource;
+  /** プレビュー合成用の代表 RGB (0..255) */
+  previewRgb: [number, number, number];
+  eskoInkType?: string;
+  layerNames: string[];
+  usedOnPages: number[];
+}
+
+export type PlateRoleOverrides = Record<string, PlateRole>;
+
+export interface PlateKeywordRules {
+  white: string[];
+  dieline: string[];
+  varnish: string[];
+}
+
+export interface PreflightRuleConfig {
+  minBleedMm: number;
+  minImageDpi: number;
+  minTextPt: number;
+  minReverseTextPt: number;
+  maxPlateCount: number;
+  keywordRules: PlateKeywordRules;
+}
+
+export const DEFAULT_PLATE_KEYWORD_RULES: PlateKeywordRules = {
+  white: ['white', '白', 'シロ', 'しろ', 'w版', '白版', 'opaque'],
+  dieline: [
+    'dieline',
+    'die',
+    'cut',
+    'crease',
+    'kiss',
+    '抜き',
+    '抜型',
+    '罫',
+    'トムソン',
+    'cad',
+    'technical',
+    '打抜',
+    '型線',
+  ],
+  varnish: ['varnish', 'lacquer', 'coating', 'coat', 'opニス', 'ニス', 'グロス', 'マット'],
+};
+
+export const DEFAULT_RULE_CONFIG: PreflightRuleConfig = {
+  minBleedMm: 3.0,
+  minImageDpi: 300,
+  minTextPt: 5.5,
+  minReverseTextPt: 6.5,
+  maxPlateCount: 8,
+  keywordRules: DEFAULT_PLATE_KEYWORD_RULES,
+};
+
+export type IssueSeverity = 'error' | 'warning' | 'info';
+
+export type IssueCategory = 'geometry' | 'font' | 'image' | 'color' | 'plate';
+
+export interface PreflightIssue {
+  id: string;
+  ruleId: string;
+  pageNumber: number;
+  severity: IssueSeverity;
+  category: IssueCategory;
+  title: string;
+  detail: string;
+  measuredValue?: string;
+  thresholdValue?: string;
+  /** フォントサイズ関連の指摘における pt 値（pt / Q 切替表示用） */
+  fontSizePt?: number;
+  recommendation: string;
+  /** MediaBox 原点基準のレンダリング座標系（pt, 左上原点） */
+  bboxPt?: BoxRectPt;
+}
+
+export interface InspectionSummary {
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  printablePlateCount: number;
+  status: 'ng' | 'warning' | 'ok';
+}
+
 export interface InspectionInput {
   fileName: string;
   bytes: Uint8Array;
   /** ブラウザの File.size など、読み込み前に既知のバイトサイズ（省略時は bytes.byteLength） */
   declaredSizeBytes?: number;
+  ruleConfig?: Partial<PreflightRuleConfig>;
+  plateRoleOverrides?: PlateRoleOverrides;
 }
 
 export interface SizeMm {
@@ -76,6 +175,10 @@ export interface DocumentInspectionResult {
   creator: string | null;
   pageCount: number;
   pages: PageGeometry[];
+  plates: PlateInfo[];
+  issues: PreflightIssue[];
+  summary: InspectionSummary;
+  appliedRuleConfig: PreflightRuleConfig;
 }
 
 export interface RenderPageOptions {
@@ -90,6 +193,45 @@ export interface RenderedPageImage {
   effectiveDpi: number;
   wasDownscaled: boolean;
   rgba: Uint8ClampedArray;
+}
+
+export interface SeparationChannel {
+  plateId: string;
+  name: string;
+  /** 0 = 0%, 255 = 100% の分版網点濃度配列（長さ width * height） */
+  data: Uint8Array;
+}
+
+export interface PageSeparationData {
+  pageIndex: number;
+  width: number;
+  height: number;
+  effectiveDpi: number;
+  wasDownscaled: boolean;
+  channels: SeparationChannel[];
+}
+
+export type WhiteDisplayMode = 'normal' | 'checker' | 'magenta' | 'cyan' | 'lime';
+
+export interface SeparationCompositeOptions {
+  visiblePlateIds: ReadonlySet<string>;
+  whiteDisplayMode: WhiteDisplayMode;
+}
+
+export interface EyedropperPlateValue {
+  plateId: string;
+  name: string;
+  role: PlateRole;
+  percent: number;
+  previewRgb: [number, number, number];
+}
+
+export interface EyedropperSample {
+  xPx: number;
+  yPx: number;
+  /** 絵柄版（process + spot）合算の総インキ量（%）。白版・ニス・抜き型は除外 */
+  tacPercent: number;
+  plates: EyedropperPlateValue[];
 }
 
 export interface InspectionProgress {

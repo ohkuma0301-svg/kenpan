@@ -1,13 +1,24 @@
 import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
+import { EskoInkEntry, extractEskoInksFromDocument } from './eskoXmp';
+import { RawPlateRecord, classifyPlate } from './plateClassifier';
+import {
+  buildInspectionSummary,
+  buildPlateCountIssues,
+  sortPlates,
+} from './plateEvaluation';
+import { analyzePageStructure } from './structureAnalyzer';
 import {
   BoxRectPt,
   DEFAULT_MAX_TOTAL_PIXELS,
   DEFAULT_RENDER_DPI,
+  DEFAULT_RULE_CONFIG,
   DocumentInspectionResult,
   InspectionInput,
   InspectionProgress,
   PageGeometry,
   PreflightError,
+  PreflightIssue,
+  PreflightRuleConfig,
   RenderPageOptions,
   RenderedPageImage,
   SizeMm,
@@ -16,6 +27,11 @@ import { validateInspectionInput } from './validation';
 
 export * from './types';
 export { validateFileSize, validateInspectionInput } from './validation';
+export { parseEskoInksFromXmp } from './eskoXmp';
+export { applyPlateRoleOverrides } from './plateClassifier';
+export { buildInspectionSummary, reapplyPlateRoles } from './plateEvaluation';
+export { compositeSeparations, sampleSeparationsAt } from './separationComposite';
+export { renderPageSeparations } from './separationRenderer';
 
 const MM_PER_PT = 25.4 / 72;
 const AI_NO_PDF_COMPAT_MARKERS = [
@@ -101,7 +117,7 @@ function extractPageGeometry(page: PDFPage, pageIndex: number): PageGeometry {
   };
 }
 
-function openValidatedPdfDocument(bytes: Uint8Array): PDFDocument {
+export function openValidatedPdfDocument(bytes: Uint8Array): PDFDocument {
   let doc: MuPdfDocument;
   try {
     doc = mupdf.Document.openDocument(bytes, 'application/pdf');
@@ -160,8 +176,20 @@ function openValidatedPdfDocument(bytes: Uint8Array): PDFDocument {
   }
 }
 
+function mergeRuleConfig(partial?: Partial<PreflightRuleConfig>): PreflightRuleConfig {
+  if (!partial) return DEFAULT_RULE_CONFIG;
+  return {
+    ...DEFAULT_RULE_CONFIG,
+    ...partial,
+    keywordRules: {
+      ...DEFAULT_RULE_CONFIG.keywordRules,
+      ...(partial.keywordRules ?? {}),
+    },
+  };
+}
+
 /**
- * 検版エンジン主シーム: PDF / PDF 互換 .ai を検証・解析し、基本情報と全ページの寸法・ボックス構造を返す。
+ * 検版エンジン主シーム: PDF / PDF 互換 .ai を検証・解析し、寸法・版分類・プリフライト指摘・サマリーを返す。
  */
 export async function inspectDocument(
   input: InspectionInput,
@@ -174,23 +202,33 @@ export async function inspectDocument(
   });
 
   const sourceFormat = validateInspectionInput(input);
+  const ruleConfig = mergeRuleConfig(input.ruleConfig);
+  const manualOverrides = input.plateRoleOverrides ?? {};
 
   onProgress?.({
     stage: 'opening',
     message: 'MuPDF WASM でドキュメントを読み込んでいます...',
-    percent: 30,
+    percent: 25,
   });
 
   const pdfDoc = openValidatedPdfDocument(input.bytes);
   try {
+    const eskoInks = extractEskoInksFromDocument(pdfDoc);
+    const eskoInkMap = new Map<string, EskoInkEntry>();
+    for (const ink of eskoInks) {
+      eskoInkMap.set(ink.name.toLowerCase(), ink);
+    }
+
     const pageCount = pdfDoc.countPages();
     const pages: PageGeometry[] = [];
+    const allIssues: PreflightIssue[] = [];
+    const mergedRawPlates = new Map<string, RawPlateRecord>();
 
     for (let i = 0; i < pageCount; i += 1) {
       onProgress?.({
         stage: 'analyzing-pages',
-        message: `ページ ${i + 1} / ${pageCount} の寸法・ボックス情報を抽出しています...`,
-        percent: 35 + Math.round(((i + 1) / pageCount) * 45),
+        message: `ページ ${i + 1} / ${pageCount} の構造・フォント・画像・色空間を解析しています...`,
+        percent: 30 + Math.round(((i + 1) / pageCount) * 50),
       });
 
       const page = pdfDoc.loadPage(i);
@@ -202,11 +240,47 @@ export async function inspectDocument(
             'Adobe Illustrator でファイルを開き、保存オプションの「PDF 互換ファイルを作成」をオンにして再保存するか、PDF/X 形式で書き出してください。',
           );
         }
-        pages.push(extractPageGeometry(page, i));
+
+        const geometry = extractPageGeometry(page, i);
+        pages.push(geometry);
+
+        const structure = analyzePageStructure(page, geometry, ruleConfig);
+        allIssues.push(...structure.issues);
+
+        for (const [key, rec] of structure.plateRecords.entries()) {
+          const existing = mergedRawPlates.get(key);
+          if (existing) {
+            for (const p of rec.usedOnPages) {
+              if (!existing.usedOnPages.includes(p)) existing.usedOnPages.push(p);
+            }
+            for (const l of rec.layerNames) {
+              if (!existing.layerNames.includes(l)) existing.layerNames.push(l);
+            }
+            if (!existing.previewRgb && rec.previewRgb) {
+              existing.previewRgb = rec.previewRgb;
+            }
+          } else {
+            mergedRawPlates.set(key, {
+              ...rec,
+              layerNames: [...rec.layerNames],
+              usedOnPages: [...rec.usedOnPages],
+            });
+          }
+        }
       } finally {
         page.destroy();
       }
     }
+
+    const classifiedPlates = sortPlates(
+      Array.from(mergedRawPlates.values()).map((raw) =>
+        classifyPlate(raw, eskoInkMap, ruleConfig.keywordRules, manualOverrides),
+      ),
+    );
+
+    const plateIssues = buildPlateCountIssues(classifiedPlates, ruleConfig);
+    const issues = [...allIssues, ...plateIssues];
+    const summary = buildInspectionSummary(issues, classifiedPlates);
 
     const versionNum = pdfDoc.getVersion();
     const pdfVersion =
@@ -220,6 +294,10 @@ export async function inspectDocument(
       creator: pdfDoc.getMetaData(mupdf.Document.META_INFO_CREATOR) ?? null,
       pageCount,
       pages,
+      plates: classifiedPlates,
+      issues,
+      summary,
+      appliedRuleConfig: ruleConfig,
     };
   } finally {
     pdfDoc.destroy();
@@ -227,8 +305,7 @@ export async function inspectDocument(
 }
 
 /**
- * 指定ページを MuPDF WASM で RGBA 画像としてレンダリングする。
- * 大型ページでは maxTotalPixels 上限内に収まるよう DPI を自動調整し、WASM メモリを保護する。
+ * 指定ページを MuPDF WASM で白紙ベース不透明 RGBA 画像としてレンダリングする。
  */
 export async function renderDocumentPage(
   bytes: Uint8Array,
@@ -268,7 +345,6 @@ export async function renderDocumentPage(
 
       const scale = effectiveDpi / 72;
       const matrix = mupdf.Matrix.scale(scale, scale);
-      // alpha=false で白紙ベースの不透明 RGB を生成し、Canvas 用 RGBA (alpha=255) へ詰め替える
       const pixmap = page.toPixmap(
         matrix,
         mupdf.ColorSpace.DeviceRGB,

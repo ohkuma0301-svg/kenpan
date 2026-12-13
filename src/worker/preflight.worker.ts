@@ -2,9 +2,11 @@
 
 import {
   DEFAULT_RENDER_DPI,
+  PageSeparationData,
   PreflightError,
   inspectDocument,
   renderDocumentPage,
+  renderPageSeparations,
 } from '../engine/preflightEngine';
 import { WorkerRequest, WorkerResponse } from './protocol';
 
@@ -12,6 +14,16 @@ let cachedBytes: Uint8Array | null = null;
 
 function postResponse(message: WorkerResponse, transfer: Transferable[] = []): void {
   self.postMessage(message, transfer);
+}
+
+function collectSeparationTransfers(separations: PageSeparationData): Transferable[] {
+  const buffers = new Set<ArrayBuffer>();
+  for (const ch of separations.channels) {
+    if (ch.data.buffer instanceof ArrayBuffer) {
+      buffers.add(ch.data.buffer);
+    }
+  }
+  return Array.from(buffers);
 }
 
 function serializeError(id: number, err: unknown): WorkerResponse {
@@ -64,14 +76,22 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: 'progress',
         progress: {
           stage: 'rendering',
-          message: `ページ ${req.pageIndex + 1} をレンダリングしています...`,
-          percent: 88,
+          message: `ページ ${req.pageIndex + 1} のプレビューと分版データを生成しています...`,
+          percent: 85,
         },
       });
 
       const rendered = await renderDocumentPage(bytes, req.pageIndex, {
         targetDpi: DEFAULT_RENDER_DPI,
       });
+      const separations = await renderPageSeparations(bytes, req.pageIndex, result.plates, {
+        targetDpi: DEFAULT_RENDER_DPI,
+      });
+
+      const transfers: Transferable[] = [
+        rendered.rgba.buffer,
+        ...collectSeparationTransfers(separations),
+      ];
 
       postResponse(
         {
@@ -79,8 +99,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           type: 'inspected',
           result,
           rendered,
+          separations,
         },
-        [rendered.rgba.buffer],
+        transfers,
       );
       return;
     }
@@ -99,22 +120,31 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: 'progress',
         progress: {
           stage: 'rendering',
-          message: `ページ ${req.pageIndex + 1} をレンダリングしています...`,
-          percent: 50,
+          message: `ページ ${req.pageIndex + 1} のプレビューと分版データを生成しています...`,
+          percent: 55,
         },
       });
 
       const rendered = await renderDocumentPage(cachedBytes, req.pageIndex, {
         targetDpi: DEFAULT_RENDER_DPI,
       });
+      const separations = await renderPageSeparations(cachedBytes, req.pageIndex, req.plates, {
+        targetDpi: DEFAULT_RENDER_DPI,
+      });
+
+      const transfers: Transferable[] = [
+        rendered.rgba.buffer,
+        ...collectSeparationTransfers(separations),
+      ];
 
       postResponse(
         {
           id: req.id,
           type: 'rendered',
           rendered,
+          separations,
         },
-        [rendered.rgba.buffer],
+        transfers,
       );
     }
   } catch (err) {

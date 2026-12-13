@@ -1,6 +1,8 @@
 import {
   DocumentInspectionResult,
   InspectionProgress,
+  PageSeparationData,
+  PlateInfo,
   PreflightError,
   RenderedPageImage,
 } from '../engine/types';
@@ -16,6 +18,12 @@ interface PendingRequest<T> {
 export interface InspectAndRenderOutput {
   result: DocumentInspectionResult;
   rendered: RenderedPageImage;
+  separations: PageSeparationData;
+}
+
+export interface RenderPageOutput {
+  rendered: RenderedPageImage;
+  separations: PageSeparationData;
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
@@ -48,12 +56,19 @@ export class PreflightWorkerClient {
       }
 
       if (msg.type === 'inspected') {
-        entry.resolve({ result: msg.result, rendered: msg.rendered });
+        entry.resolve({
+          result: msg.result,
+          rendered: msg.rendered,
+          separations: msg.separations,
+        });
         return;
       }
 
       if (msg.type === 'rendered') {
-        entry.resolve(msg.rendered);
+        entry.resolve({
+          rendered: msg.rendered,
+          separations: msg.separations,
+        });
         return;
       }
 
@@ -113,12 +128,14 @@ export class PreflightWorkerClient {
 
   renderPage(
     pageIndex: number,
+    plates: PlateInfo[],
     onProgress?: (progress: InspectionProgress) => void,
-  ): Promise<RenderedPageImage> {
-    return this.sendRequest<RenderedPageImage>(
+  ): Promise<RenderPageOutput> {
+    return this.sendRequest<RenderPageOutput>(
       {
         type: 'render-page',
         pageIndex,
+        plates,
       },
       [],
       onProgress,

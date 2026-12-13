@@ -1,6 +1,8 @@
 import {
   DocumentInspectionResult,
   InspectionProgress,
+  PageSeparationData,
+  PlateInfo,
   PreflightErrorCode,
   RenderedPageImage,
 } from '../engine/types';
@@ -18,6 +20,7 @@ export type WorkerRequest =
       id: number;
       type: 'render-page';
       pageIndex: number;
+      plates: PlateInfo[];
     }
   | {
       id: number;
@@ -35,11 +38,13 @@ export type WorkerResponse =
       type: 'inspected';
       result: DocumentInspectionResult;
       rendered: RenderedPageImage;
+      separations: PageSeparationData;
     }
   | {
       id: number;
       type: 'rendered';
       rendered: RenderedPageImage;
+      separations: PageSeparationData;
     }
   | {
       id: number;
