@@ -1,0 +1,181 @@
+import { ChevronLeft, ChevronRight, FileText, Layers, Ruler } from 'lucide-react';
+import { DocumentInspectionResult, RenderedPageImage } from '../engine/types';
+
+interface LeftSidebarProps {
+  document: DocumentInspectionResult | null;
+  activePageIndex: number;
+  renderedPage: RenderedPageImage | null;
+  isLoading: boolean;
+  onChangePage: (pageIndex: number) => void;
+}
+
+function formatMm(value: number): string {
+  return `${value.toFixed(1)} mm`;
+}
+
+function formatSourceLabel(format: DocumentInspectionResult['sourceFormat']): string {
+  return format === 'ai-pdf-compatible' ? 'Illustrator（PDF 互換 .ai）' : 'PDF';
+}
+
+export function LeftSidebar({
+  document,
+  activePageIndex,
+  renderedPage,
+  isLoading,
+  onChangePage,
+}: LeftSidebarProps) {
+  const activePage = document?.pages[activePageIndex] ?? null;
+
+  return (
+    <aside className="flex w-72 shrink-0 flex-col border-r border-slate-800 bg-slate-900/90">
+      <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
+        <section className="space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+            <FileText className="h-3.5 w-3.5 text-sky-400" />
+            <span>基本情報</span>
+          </div>
+
+          {!document ? (
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs leading-relaxed text-slate-400">
+              PDF または PDF 互換 <code className="text-slate-300">.ai</code> ファイルを投入すると、ページ数・仕上がりサイズ・塗り足し情報が表示されます。
+            </div>
+          ) : (
+            <div className="space-y-2.5 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+              <dl className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-400">形式</dt>
+                  <dd className="font-medium text-slate-200">
+                    {formatSourceLabel(document.sourceFormat)}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-400">PDF バージョン</dt>
+                  <dd className="font-mono text-slate-200">{document.pdfVersion ?? '不明'}</dd>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <dt className="text-slate-400">総ページ数</dt>
+                  <dd className="font-medium text-slate-200">{document.pageCount} ページ</dd>
+                </div>
+                {document.creator && (
+                  <div className="flex items-start justify-between gap-2">
+                    <dt className="shrink-0 text-slate-400">作成ソフト</dt>
+                    <dd
+                      className="max-w-[155px] truncate text-right text-slate-300"
+                      title={document.creator}
+                    >
+                      {document.creator}
+                    </dd>
+                  </div>
+                )}
+              </dl>
+
+              {document.pageCount > 1 && (
+                <div className="flex items-center justify-between border-t border-slate-800 pt-2.5">
+                  <button
+                    type="button"
+                    disabled={isLoading || activePageIndex <= 0}
+                    onClick={() => onChangePage(activePageIndex - 1)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                    前へ
+                  </button>
+                  <span className="font-mono text-[11px] text-slate-300">
+                    {activePageIndex + 1} / {document.pageCount}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isLoading || activePageIndex >= document.pageCount - 1}
+                    onClick={() => onChangePage(activePageIndex + 1)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    次へ
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+
+        {activePage && (
+          <section className="space-y-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+              <Ruler className="h-3.5 w-3.5 text-cyan-400" />
+              <span>ページ {activePage.pageNumber} 寸法・ボックス</span>
+            </div>
+
+            <div className="space-y-3 rounded-lg border border-slate-800 bg-slate-950/70 p-3 text-xs">
+              <div>
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="font-medium text-cyan-300">仕上がり（TrimBox）</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      activePage.hasTrimBox
+                        ? 'bg-cyan-500/15 text-cyan-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {activePage.hasTrimBox ? '設定あり' : '未設定 (MediaBox)'}
+                  </span>
+                </div>
+                <p className="font-mono text-sm font-semibold text-slate-100">
+                  {formatMm(activePage.trimSizeMm.width)} × {formatMm(activePage.trimSizeMm.height)}
+                </p>
+              </div>
+
+              <div className="border-t border-slate-800 pt-2.5">
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="font-medium text-pink-300">塗り足し（BleedBox）</span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      activePage.hasBleedBox
+                        ? 'bg-pink-500/15 text-pink-300'
+                        : 'bg-amber-500/15 text-amber-300'
+                    }`}
+                  >
+                    {activePage.hasBleedBox ? '設定あり' : '未設定'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1 font-mono text-[11px] text-slate-300">
+                  <span>上: {formatMm(activePage.bleedMarginsMm.top)}</span>
+                  <span>下: {formatMm(activePage.bleedMarginsMm.bottom)}</span>
+                  <span>左: {formatMm(activePage.bleedMarginsMm.left)}</span>
+                  <span>右: {formatMm(activePage.bleedMarginsMm.right)}</span>
+                </div>
+              </div>
+
+              <div className="border-t border-slate-800 pt-2.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-400">MediaBox（用紙全体）</span>
+                  <span className="font-mono text-slate-300">
+                    {formatMm(activePage.mediaSizeMm.width)} × {formatMm(activePage.mediaSizeMm.height)}
+                  </span>
+                </div>
+                {renderedPage && (
+                  <div className="mt-1.5 flex items-center justify-between text-[11px]">
+                    <span className="text-slate-400">表示解像度</span>
+                    <span className="font-mono text-slate-300">
+                      {Math.round(renderedPage.effectiveDpi)} dpi
+                      {renderedPage.wasDownscaled ? '（自動調整）' : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        <section className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+            <Layers className="h-3.5 w-3.5 text-slate-500" />
+            <span>分版・ナビゲーション</span>
+          </div>
+          <div className="rounded-lg border border-dashed border-slate-800 bg-slate-950/40 p-3 text-[11px] leading-relaxed text-slate-500">
+            分版 ON/OFF・白版擬似カラー・スポイト表示・ページサムネイル一覧は後続チケットで順次追加されます。
+          </div>
+        </section>
+      </div>
+    </aside>
+  );
+}

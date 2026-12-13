@@ -1,0 +1,275 @@
+import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
+import {
+  BoxRectPt,
+  DEFAULT_MAX_TOTAL_PIXELS,
+  DEFAULT_RENDER_DPI,
+  DocumentInspectionResult,
+  InspectionInput,
+  InspectionProgress,
+  PageGeometry,
+  PreflightError,
+  RenderPageOptions,
+  RenderedPageImage,
+  SizeMm,
+} from './types';
+import { validateInspectionInput } from './validation';
+
+export * from './types';
+export { validateInspectionInput } from './validation';
+
+const MM_PER_PT = 25.4 / 72;
+
+function ptToMm(pt: number): number {
+  return pt * MM_PER_PT;
+}
+
+function normalizeBoxRelativeToMedia(box: Rect, media: Rect): BoxRectPt {
+  const [mx0, my0] = media;
+  return {
+    x0: box[0] - mx0,
+    y0: box[1] - my0,
+    x1: box[2] - mx0,
+    y1: box[3] - my0,
+  };
+}
+
+function boxSizeMm(box: BoxRectPt): SizeMm {
+  return {
+    width: Math.max(0, ptToMm(box.x1 - box.x0)),
+    height: Math.max(0, ptToMm(box.y1 - box.y0)),
+  };
+}
+
+function hasExplicitPageBox(page: PDFPage, boxName: 'TrimBox' | 'BleedBox'): boolean {
+  const pageObj = page.getObject();
+  const boxObj = pageObj.get(boxName);
+  return !boxObj.isNull();
+}
+
+function extractPageGeometry(page: PDFPage, pageIndex: number): PageGeometry {
+  const hasTrimBox = hasExplicitPageBox(page, 'TrimBox');
+  const hasBleedBox = hasExplicitPageBox(page, 'BleedBox');
+
+  const mediaRect = page.getBounds('MediaBox');
+  const trimRect = hasTrimBox ? page.getBounds('TrimBox') : mediaRect;
+  const bleedRect = hasBleedBox ? page.getBounds('BleedBox') : trimRect;
+
+  const mediaBoxPt = normalizeBoxRelativeToMedia(mediaRect, mediaRect);
+  const trimBoxPt = normalizeBoxRelativeToMedia(trimRect, mediaRect);
+  const bleedBoxPt = normalizeBoxRelativeToMedia(bleedRect, mediaRect);
+
+  const bleedMarginsMm = hasBleedBox
+    ? {
+        top: Math.max(0, ptToMm(trimBoxPt.y0 - bleedBoxPt.y0)),
+        right: Math.max(0, ptToMm(bleedBoxPt.x1 - trimBoxPt.x1)),
+        bottom: Math.max(0, ptToMm(bleedBoxPt.y1 - trimBoxPt.y1)),
+        left: Math.max(0, ptToMm(trimBoxPt.x0 - bleedBoxPt.x0)),
+      }
+    : { top: 0, right: 0, bottom: 0, left: 0 };
+
+  return {
+    pageNumber: pageIndex + 1,
+    hasTrimBox,
+    hasBleedBox,
+    mediaBoxPt,
+    trimBoxPt,
+    bleedBoxPt,
+    mediaSizeMm: boxSizeMm(mediaBoxPt),
+    trimSizeMm: boxSizeMm(trimBoxPt),
+    bleedSizeMm: boxSizeMm(bleedBoxPt),
+    bleedMarginsMm,
+  };
+}
+
+function openValidatedPdfDocument(bytes: Uint8Array): PDFDocument {
+  let doc: MuPdfDocument;
+  try {
+    doc = mupdf.Document.openDocument(bytes, 'application/pdf');
+  } catch {
+    throw new PreflightError(
+      'CORRUPTED_PDF',
+      'PDF データの解析に失敗しました。ファイルが破損している可能性があります。',
+      '元の制作ソフト（PackEdge / Illustrator 等）から PDF を再書き出しして再度お試しください。',
+    );
+  }
+
+  try {
+    if (doc.needsPassword()) {
+      doc.destroy();
+      throw new PreflightError(
+        'ENCRYPTED_PDF',
+        'パスワード保護（暗号化）された PDF のため検版できません。',
+        'セキュリティ設定（開くパスワード・暗号化）を解除した入稿用 PDF を書き出してから再度投入してください。',
+      );
+    }
+
+    const pdfDoc = doc.asPDF();
+    if (!pdfDoc) {
+      doc.destroy();
+      throw new PreflightError(
+        'CORRUPTED_PDF',
+        '有効な PDF 構造として認識できませんでした。',
+        'PackEdge または Illustrator から PDF 形式で再書き出ししてください。',
+      );
+    }
+
+    if (pdfDoc.countPages() <= 0) {
+      pdfDoc.destroy();
+      throw new PreflightError(
+        'CORRUPTED_PDF',
+        'PDF 内に有効なページが見つかりませんでした（破損または空の PDF です）。',
+        '出力元のデータにページが含まれているか確認し、再書き出ししてください。',
+      );
+    }
+
+    return pdfDoc;
+  } catch (err) {
+    if (err instanceof PreflightError) {
+      throw err;
+    }
+    try {
+      doc.destroy();
+    } catch {
+      // ignore double destroy
+    }
+    throw new PreflightError(
+      'CORRUPTED_PDF',
+      'PDF 内部構造の読み込み中にエラーが発生しました。',
+      'ファイルが破損している可能性があります。再書き出ししてご確認ください。',
+    );
+  }
+}
+
+/**
+ * 検版エンジン主シーム: PDF / PDF 互換 .ai を検証・解析し、基本情報と全ページの寸法・ボックス構造を返す。
+ */
+export async function inspectDocument(
+  input: InspectionInput,
+  onProgress?: (progress: InspectionProgress) => void,
+): Promise<DocumentInspectionResult> {
+  onProgress?.({
+    stage: 'validating',
+    message: 'ファイル形式とサイズを検証しています...',
+    percent: 10,
+  });
+
+  const sourceFormat = validateInspectionInput(input);
+
+  onProgress?.({
+    stage: 'opening',
+    message: 'MuPDF WASM でドキュメントを読み込んでいます...',
+    percent: 30,
+  });
+
+  const pdfDoc = openValidatedPdfDocument(input.bytes);
+  try {
+    const pageCount = pdfDoc.countPages();
+    const pages: PageGeometry[] = [];
+
+    for (let i = 0; i < pageCount; i += 1) {
+      onProgress?.({
+        stage: 'analyzing-pages',
+        message: `ページ ${i + 1} / ${pageCount} の寸法・ボックス情報を抽出しています...`,
+        percent: 35 + Math.round(((i + 1) / pageCount) * 45),
+      });
+
+      const page = pdfDoc.loadPage(i);
+      try {
+        pages.push(extractPageGeometry(page, i));
+      } finally {
+        page.destroy();
+      }
+    }
+
+    const versionNum = pdfDoc.getVersion();
+    const pdfVersion =
+      versionNum > 0 ? `${Math.floor(versionNum / 10)}.${versionNum % 10}` : null;
+
+    return {
+      fileName: input.fileName,
+      fileSizeBytes: input.declaredSizeBytes ?? input.bytes.byteLength,
+      sourceFormat,
+      pdfVersion,
+      creator: pdfDoc.getMetaData(mupdf.Document.META_INFO_CREATOR) ?? null,
+      producer: pdfDoc.getMetaData(mupdf.Document.META_INFO_PRODUCER) ?? null,
+      pageCount,
+      pages,
+    };
+  } finally {
+    pdfDoc.destroy();
+  }
+}
+
+/**
+ * 指定ページを MuPDF WASM で RGBA 画像としてレンダリングする。
+ * 大型ページでは maxTotalPixels 上限内に収まるよう DPI を自動調整し、WASM メモリを保護する。
+ */
+export async function renderDocumentPage(
+  bytes: Uint8Array,
+  pageIndex: number,
+  options: RenderPageOptions = {},
+): Promise<RenderedPageImage> {
+  const targetDpi = options.targetDpi ?? DEFAULT_RENDER_DPI;
+  const maxTotalPixels = options.maxTotalPixels ?? DEFAULT_MAX_TOTAL_PIXELS;
+
+  const pdfDoc = openValidatedPdfDocument(bytes);
+  try {
+    const pageCount = pdfDoc.countPages();
+    if (pageIndex < 0 || pageIndex >= pageCount) {
+      throw new PreflightError(
+        'INVALID_PAGE_INDEX',
+        `ページ番号が範囲外です（指定: ${pageIndex + 1}, 総ページ数: ${pageCount}）。`,
+        '存在するページ番号を指定してください。',
+      );
+    }
+
+    const page = pdfDoc.loadPage(pageIndex);
+    try {
+      const mediaRect = page.getBounds('MediaBox');
+      const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
+      const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
+
+      const rawScale = targetDpi / 72;
+      const estimatedPixels = widthPt * rawScale * (heightPt * rawScale);
+
+      let effectiveDpi = targetDpi;
+      let wasDownscaled = false;
+      if (estimatedPixels > maxTotalPixels) {
+        const factor = Math.sqrt(maxTotalPixels / estimatedPixels);
+        effectiveDpi = Math.max(1, targetDpi * factor);
+        wasDownscaled = true;
+      }
+
+      const scale = effectiveDpi / 72;
+      const matrix = mupdf.Matrix.scale(scale, scale);
+      const pixmap = page.toPixmap(
+        matrix,
+        mupdf.ColorSpace.DeviceRGB,
+        true,
+        true,
+        undefined,
+        'MediaBox',
+      );
+      try {
+        const width = pixmap.getWidth();
+        const height = pixmap.getHeight();
+        // WASM ヒープのビューから独立したコピーを作成してから pixmap を解放する
+        const rgba = new Uint8ClampedArray(pixmap.getPixels());
+        return {
+          pageIndex,
+          width,
+          height,
+          effectiveDpi,
+          wasDownscaled,
+          rgba,
+        };
+      } finally {
+        pixmap.destroy();
+      }
+    } finally {
+      page.destroy();
+    }
+  } finally {
+    pdfDoc.destroy();
+  }
+}
