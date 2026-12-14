@@ -1,4 +1,5 @@
 import {
+  CheckProfile,
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
@@ -57,6 +58,17 @@ export type WorkerRequest =
     }
   | {
       id: number;
+      type: 'generate-pdf-report';
+      documentId: string;
+      fileName?: string;
+      buffer?: ArrayBuffer;
+      declaredSizeBytes?: number;
+      result: DocumentInspectionResult;
+      profile: CheckProfile;
+      generatedAt?: string;
+    }
+  | {
+      id: number;
       type: 'clear-document';
     };
 
@@ -79,6 +91,11 @@ export type WorkerResponse =
       type: 'rendered';
       rendered: RenderedPageImage;
       separations: PageSeparationData;
+    }
+  | {
+      id: number;
+      type: 'pdf-report';
+      pdfBuffer: ArrayBuffer;
     }
   | {
       id: number;

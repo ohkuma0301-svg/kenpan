@@ -8,6 +8,11 @@ import { ProfileManagerModal } from './components/ProfileManagerModal';
 import { RightInspector, TextUnitMode } from './components/RightInspector';
 import { BUILT_IN_PROFILES } from './engine/profiles';
 import {
+  buildReportFileName,
+  generateCsvReport,
+  generateJsonReport,
+} from './engine/reportGenerator';
+import {
   CheckProfile,
   DetectedBarcode,
   DisplayOverlayMode,
@@ -58,6 +63,18 @@ function toPreflightError(err: unknown, fallbackMessage: string): PreflightError
   );
 }
 
+function triggerBlobDownload(blob: Blob, fileName: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function App() {
   const clientRef = useRef<PreflightWorkerClient | null>(null);
   const queueItemsRef = useRef<FileQueueItem[]>([]);
@@ -96,6 +113,7 @@ export function App() {
   const [focusRequestSeq, setFocusRequestSeq] = useState(0);
   const [textUnitMode, setTextUnitMode] = useState<TextUnitMode>('pt');
   const [isLoading, setIsLoading] = useState(false);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [progress, setProgress] = useState<InspectionProgress | null>(null);
   const [error, setError] = useState<PreflightError | null>(null);
   const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
@@ -827,6 +845,52 @@ export function App() {
     }
   }, []);
 
+  const handleExportCsv = useCallback(() => {
+    if (!documentResult) return;
+    const csv = generateCsvReport(documentResult, activeProfile);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    triggerBlobDownload(blob, buildReportFileName(documentResult.fileName, 'csv'));
+  }, [documentResult, activeProfile]);
+
+  const handleExportJson = useCallback(() => {
+    if (!documentResult) return;
+    const json = generateJsonReport(documentResult, activeProfile);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    triggerBlobDownload(blob, buildReportFileName(documentResult.fileName, 'json'));
+  }, [documentResult, activeProfile]);
+
+  const handleExportPdf = useCallback(async () => {
+    const client = clientRef.current;
+    const currentItem = queueItemsRef.current.find((q) => q.id === activeQueueIdRef.current);
+    if (!client || !currentItem || !currentItem.result || !currentItem.file) return;
+
+    const gen = sessionGenRef.current;
+    setIsExportingPdf(true);
+    setError(null);
+    try {
+      const fileIfReloadNeeded =
+        workerLoadedQueueIdRef.current !== currentItem.id ? currentItem.file : undefined;
+      const pdfBytes = await client.generatePdfReport(
+        currentItem.id,
+        currentItem.result,
+        activeProfile,
+        undefined,
+        fileIfReloadNeeded,
+      );
+      if (sessionGenRef.current !== gen) return;
+      const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
+      triggerBlobDownload(blob, buildReportFileName(currentItem.result.fileName, 'pdf'));
+    } catch (err) {
+      if (sessionGenRef.current === gen) {
+        setError(toPreflightError(err, 'PDF レポートの生成中にエラーが発生しました'));
+      }
+    } finally {
+      if (sessionGenRef.current === gen) {
+        setIsExportingPdf(false);
+      }
+    }
+  }, [activeProfile]);
+
   // 画面全体（ヘッダー・キューバー・サイドバー含む）でのファイル D&D 受け付け
   const handleRootDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     if (!e.dataTransfer.types.includes('Files')) return;
@@ -892,11 +956,15 @@ export function App() {
         historyCount={historyEntries.length}
         hasSessionData={queueItems.length > 0}
         isLoading={isLoading}
+        isExportingPdf={isExportingPdf}
         textUnitMode={textUnitMode}
         onSelectProfile={handleSelectProfile}
         onOpenProfileManager={() => setIsProfileModalOpen(true)}
         onOpenHistory={() => setIsHistoryModalOpen(true)}
         onToggleTextUnitMode={() => setTextUnitMode((m) => (m === 'pt' ? 'pt-q' : 'pt'))}
+        onExportPdf={() => void handleExportPdf()}
+        onExportCsv={handleExportCsv}
+        onExportJson={handleExportJson}
         onSelectFiles={handleSelectFiles}
         onClearAllData={handleClearAllData}
       />

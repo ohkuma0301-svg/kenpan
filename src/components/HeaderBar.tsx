@@ -1,5 +1,19 @@
-import { useRef } from 'react';
-import { FileUp, History, Layers, ShieldCheck, Sliders, Trash2, Type } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  ChevronDown,
+  FileCode2,
+  FileDown,
+  FileSpreadsheet,
+  FileText,
+  FileUp,
+  History,
+  Layers,
+  Loader2,
+  ShieldCheck,
+  Sliders,
+  Trash2,
+  Type,
+} from 'lucide-react';
 import { CheckProfile, DocumentInspectionResult } from '../engine/types';
 import { formatFileSize } from '../storage/sessionQueue';
 import { TextUnitMode } from './RightInspector';
@@ -11,11 +25,15 @@ interface HeaderBarProps {
   historyCount: number;
   hasSessionData: boolean;
   isLoading: boolean;
+  isExportingPdf: boolean;
   textUnitMode: TextUnitMode;
   onSelectProfile: (profileId: string) => void;
   onOpenProfileManager: () => void;
   onOpenHistory: () => void;
   onToggleTextUnitMode: () => void;
+  onExportPdf: () => void;
+  onExportCsv: () => void;
+  onExportJson: () => void;
   onSelectFiles: (files: File[]) => void;
   onClearAllData: () => void;
 }
@@ -27,15 +45,39 @@ export function HeaderBar({
   historyCount,
   hasSessionData,
   isLoading,
+  isExportingPdf,
   textUnitMode,
   onSelectProfile,
   onOpenProfileManager,
   onOpenHistory,
   onToggleTextUnitMode,
+  onExportPdf,
+  onExportCsv,
+  onExportJson,
   onSelectFiles,
   onClearAllData,
 }: HeaderBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!isExportMenuOpen) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setIsExportMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsExportMenuOpen(false);
+    };
+    window.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isExportMenuOpen]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
@@ -148,6 +190,91 @@ export function HeaderBar({
             </span>
           )}
         </button>
+
+        {document && (
+          <div ref={exportMenuRef} className="relative">
+            <button
+              type="button"
+              disabled={isLoading || isExportingPdf}
+              onClick={() => setIsExportMenuOpen((open) => !open)}
+              aria-haspopup="menu"
+              aria-expanded={isExportMenuOpen}
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-600/30 disabled:cursor-not-allowed disabled:opacity-50"
+              title="検版レポート（ビジュアル PDF / CSV / JSON）をブラウザ内でローカル生成してダウンロード"
+            >
+              {isExportingPdf ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-300" />
+              ) : (
+                <FileDown className="h-3.5 w-3.5 text-emerald-300" />
+              )}
+              <span className="hidden sm:inline">
+                {isExportingPdf ? 'PDF生成中...' : 'レポート出力'}
+              </span>
+              <ChevronDown className="h-3 w-3 text-emerald-300/80" />
+            </button>
+
+            {isExportMenuOpen && (
+              <div
+                role="menu"
+                className="absolute right-0 z-40 mt-1.5 w-64 overflow-hidden rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs shadow-2xl"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsExportMenuOpen(false);
+                    onExportPdf();
+                  }}
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                >
+                  <FileText className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <div>
+                    <div className="font-medium text-slate-100">PDF レポート（ビジュアル）</div>
+                    <div className="text-[10px] text-slate-400">
+                      全ページマーカー画像・版一覧・詳細ガイド（日本語埋込）
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsExportMenuOpen(false);
+                    onExportCsv();
+                  }}
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                >
+                  <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                  <div>
+                    <div className="font-medium text-slate-100">CSV 出力（Excel 向け）</div>
+                    <div className="text-[10px] text-slate-400">
+                      UTF-8 BOM 付き・全ページ指摘一覧（文字化け対策済）
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setIsExportMenuOpen(false);
+                    onExportJson();
+                  }}
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                >
+                  <FileCode2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                  <div>
+                    <div className="font-medium text-slate-100">JSON 出力（構造化データ）</div>
+                    <div className="text-[10px] text-slate-400">
+                      メタデータ・版分類・指摘・バーコード・TAC/網点サマリー
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         <input
           ref={inputRef}

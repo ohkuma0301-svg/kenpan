@@ -10,6 +10,7 @@ import {
   Info,
   QrCode,
 } from 'lucide-react';
+import { ISSUE_CATEGORY_LABELS } from '../engine/reportGenerator';
 import {
   DetectedBarcode,
   DocumentInspectionResult,
@@ -32,18 +33,7 @@ interface RightInspectorProps {
   onSelectBarcode: (barcode: DetectedBarcode) => void;
 }
 
-const CATEGORY_LABELS: Record<IssueCategory, string> = {
-  geometry: '寸法・塗り足し',
-  font: 'フォント・文字',
-  image: '画像解像度',
-  color: 'カラー空間',
-  plate: '版構成',
-  overprint: '抜き型・白版・OP',
-  hairline: '細線・アウトライン',
-  tac: '総インキ量 (TAC)',
-  halftone: '網点（飛び/潰れ）',
-  barcode: 'バーコード',
-};
+const CATEGORY_LABELS = ISSUE_CATEGORY_LABELS;
 
 const PT_TO_Q = 25.4 / 72 / 0.25; // 1 Q = 0.25 mm
 

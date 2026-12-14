@@ -52,6 +52,13 @@ export {
   verifyBarcodeCheckDigit,
   verifyMod10Weight3CheckDigit,
 } from './barcodeAnalyzer';
+export {
+  REPORT_SCHEMA_VERSION,
+  buildReportFileName,
+  generateCsvReport,
+  generateJsonReport,
+} from './reportGenerator';
+export { generateVisualPdfReport, renderPageReportSnapshots } from './pdfReportGenerator';
 
 const MM_PER_PT = 25.4 / 72;
 const AI_NO_PDF_COMPAT_MARKERS = [

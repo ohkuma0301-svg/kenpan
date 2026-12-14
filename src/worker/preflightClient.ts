@@ -1,4 +1,5 @@
 import {
+  CheckProfile,
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
@@ -81,6 +82,11 @@ export class PreflightWorkerClient {
           rendered: msg.rendered,
           separations: msg.separations,
         });
+        return;
+      }
+
+      if (msg.type === 'pdf-report') {
+        entry.resolve(new Uint8Array(msg.pdfBuffer));
         return;
       }
 
@@ -224,6 +230,38 @@ export class PreflightWorkerClient {
         targetDpi,
       },
       [],
+      onProgress,
+    );
+  }
+
+  async generatePdfReport(
+    documentId: string,
+    result: DocumentInspectionResult,
+    profile: CheckProfile,
+    onProgress?: (progress: InspectionProgress) => void,
+    fileIfReloadNeeded?: File,
+    generatedAt?: string,
+  ): Promise<Uint8Array> {
+    let buffer: ArrayBuffer | undefined;
+    const transfer: Transferable[] = [];
+    if (fileIfReloadNeeded) {
+      validateFileSize(fileIfReloadNeeded.size);
+      buffer = await fileIfReloadNeeded.arrayBuffer();
+      transfer.push(buffer);
+    }
+
+    return this.sendRequest<Uint8Array>(
+      {
+        type: 'generate-pdf-report',
+        documentId,
+        fileName: fileIfReloadNeeded?.name,
+        buffer,
+        declaredSizeBytes: fileIfReloadNeeded?.size,
+        result,
+        profile,
+        generatedAt,
+      },
+      transfer,
       onProgress,
     );
   }

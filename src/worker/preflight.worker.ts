@@ -7,6 +7,7 @@ import {
   PlateInfo,
   PreflightError,
   RenderedPageImage,
+  generateVisualPdfReport,
   inspectDocument,
   renderDocumentPage,
   renderDocumentThumbnails,
@@ -265,6 +266,33 @@ async function handleRequest(req: WorkerRequest): Promise<void> {
       );
 
       postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);
+      return;
+    }
+
+    if (req.type === 'generate-pdf-report') {
+      const pdfSourceBytes =
+        req.buffer !== undefined
+          ? new Uint8Array(req.buffer)
+          : requireCachedDocument(req.documentId).bytes;
+
+      postResponse({
+        id: req.id,
+        type: 'progress',
+        progress: {
+          stage: 'rendering',
+          message: 'ビジュアル PDF レポートを生成しています...',
+          percent: 65,
+        },
+      });
+
+      const reportBytes = await generateVisualPdfReport({
+        pdfBytes: pdfSourceBytes,
+        result: req.result,
+        profile: req.profile,
+        generatedAt: req.generatedAt,
+      });
+      const pdfBuffer = new Uint8Array(reportBytes).buffer;
+      postResponse({ id: req.id, type: 'pdf-report', pdfBuffer }, [pdfBuffer]);
     }
   } catch (err) {
     if (req.type === 'inspect-and-render' || req.type === 'load-and-render') {
