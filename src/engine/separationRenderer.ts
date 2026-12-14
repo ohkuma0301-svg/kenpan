@@ -5,6 +5,7 @@ import mupdf, {
   DrawDevice,
   Image as MuPdfImage,
   Matrix,
+  PDFDocument,
   PDFPage,
   Path,
   Rect,
@@ -368,6 +369,79 @@ function renderSingleSpotChannel(
 }
 
 /**
+ * すでに開かれた PDFDocument から指定ページのマルチチャンネル分版データを生成する（PDF 再オープン回避用）。
+ */
+export function renderPageSeparationsFromDoc(
+  pdfDoc: PDFDocument,
+  pageIndex: number,
+  plates: PlateInfo[],
+  options: RenderPageOptions = {},
+): PageSeparationData {
+  const targetDpi = options.targetDpi ?? DEFAULT_RENDER_DPI;
+  const maxTotalPixels = options.maxTotalPixels ?? DEFAULT_MAX_TOTAL_PIXELS;
+
+  validatePageIndex(pageIndex, pdfDoc.countPages());
+
+  const page = pdfDoc.loadPage(pageIndex);
+  try {
+    const { effectiveDpi, scale, wasDownscaled, width, height } = computePageRenderScale(
+      page,
+      targetDpi,
+      maxTotalPixels,
+    );
+    const scaleMatrix = buildMediaOriginScaleMatrix(page, scale);
+
+    const spotPlates = plates.filter((p) => p.kind === 'spot');
+    const roleByName = new Map<string, PlateRole>(plates.map((p) => [p.name, p.role]));
+
+    const processData = renderProcessChannels(
+      page,
+      scaleMatrix,
+      width,
+      height,
+      spotPlates.length > 0,
+      roleByName,
+    );
+
+    const channels: SeparationChannel[] = [];
+    for (const plate of plates) {
+      if (plate.kind === 'process' && isProcessPlateName(plate.name)) {
+        channels.push({
+          plateId: plate.id,
+          name: plate.name,
+          data: processData[plate.name],
+        });
+      } else {
+        const spotChannel = renderSingleSpotChannel(
+          page,
+          scaleMatrix,
+          width,
+          height,
+          plate,
+          roleByName,
+        );
+        channels.push({
+          plateId: plate.id,
+          name: plate.name,
+          data: spotChannel,
+        });
+      }
+    }
+
+    return {
+      pageIndex,
+      width,
+      height,
+      effectiveDpi,
+      wasDownscaled,
+      channels,
+    };
+  } finally {
+    page.destroy();
+  }
+}
+
+/**
  * 指定ページの CMYK＋全特色のマルチチャンネル分版データを生成する。
  */
 export async function renderPageSeparations(
@@ -376,70 +450,9 @@ export async function renderPageSeparations(
   plates: PlateInfo[],
   options: RenderPageOptions = {},
 ): Promise<PageSeparationData> {
-  const targetDpi = options.targetDpi ?? DEFAULT_RENDER_DPI;
-  const maxTotalPixels = options.maxTotalPixels ?? DEFAULT_MAX_TOTAL_PIXELS;
-
   const pdfDoc = openValidatedPdfDocument(bytes);
   try {
-    validatePageIndex(pageIndex, pdfDoc.countPages());
-
-    const page = pdfDoc.loadPage(pageIndex);
-    try {
-      const { effectiveDpi, scale, wasDownscaled, width, height } = computePageRenderScale(
-        page,
-        targetDpi,
-        maxTotalPixels,
-      );
-      const scaleMatrix = buildMediaOriginScaleMatrix(page, scale);
-
-      const spotPlates = plates.filter((p) => p.kind === 'spot');
-      const roleByName = new Map<string, PlateRole>(plates.map((p) => [p.name, p.role]));
-
-      const processData = renderProcessChannels(
-        page,
-        scaleMatrix,
-        width,
-        height,
-        spotPlates.length > 0,
-        roleByName,
-      );
-
-      const channels: SeparationChannel[] = [];
-      for (const plate of plates) {
-        if (plate.kind === 'process' && isProcessPlateName(plate.name)) {
-          channels.push({
-            plateId: plate.id,
-            name: plate.name,
-            data: processData[plate.name],
-          });
-        } else {
-          const spotChannel = renderSingleSpotChannel(
-            page,
-            scaleMatrix,
-            width,
-            height,
-            plate,
-            roleByName,
-          );
-          channels.push({
-            plateId: plate.id,
-            name: plate.name,
-            data: spotChannel,
-          });
-        }
-      }
-
-      return {
-        pageIndex,
-        width,
-        height,
-        effectiveDpi,
-        wasDownscaled,
-        channels,
-      };
-    } finally {
-      page.destroy();
-    }
+    return renderPageSeparationsFromDoc(pdfDoc, pageIndex, plates, options);
   } finally {
     pdfDoc.destroy();
   }

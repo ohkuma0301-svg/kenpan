@@ -80,6 +80,7 @@ export interface RuleSeverityMap {
   hairlineStroke: RuleSeveritySetting;
   tacExceeded: RuleSeveritySetting;
   highlightDotTooLow: RuleSeveritySetting;
+  gradientHardEdge: RuleSeveritySetting;
   shadowDotTooHigh: RuleSeveritySetting;
 }
 
@@ -101,6 +102,7 @@ export const DEFAULT_RULE_SEVERITIES: RuleSeverityMap = {
   hairlineStroke: 'error',
   tacExceeded: 'error',
   highlightDotTooLow: 'warning',
+  gradientHardEdge: 'warning',
   shadowDotTooHigh: 'warning',
 };
 
@@ -177,7 +179,16 @@ export const DEFAULT_RULE_CONFIG: PreflightRuleConfig = {
 
 export type IssueSeverity = 'error' | 'warning' | 'info';
 
-export type IssueCategory = 'geometry' | 'font' | 'image' | 'color' | 'plate' | 'overprint';
+export type IssueCategory =
+  | 'geometry'
+  | 'font'
+  | 'image'
+  | 'color'
+  | 'plate'
+  | 'overprint'
+  | 'hairline'
+  | 'tac'
+  | 'halftone';
 
 export type PreflightRuleId =
   | 'bleed-missing'
@@ -193,7 +204,15 @@ export type PreflightRuleId =
   | 'dieline-overprint-off'
   | 'white-knockout-risk'
   | 'black-overprint-off'
-  | 'rich-black-small-object';
+  | 'rich-black-small-object'
+  | 'hairline-stroke'
+  | 'reverse-hairline-stroke'
+  | 'outlined-thin-path'
+  | 'outlined-reverse-thin-path'
+  | 'tac-exceeded'
+  | 'highlight-dot-too-low'
+  | 'gradient-hard-edge'
+  | 'shadow-dot-too-high';
 
 export interface PreflightIssue {
   id: string;
@@ -316,6 +335,10 @@ export interface PageSeparationData {
 }
 
 export type WhiteDisplayMode = 'normal' | 'checker' | 'magenta' | 'cyan' | 'lime';
+
+export type DisplayOverlayMode = 'normal' | 'tac-heatmap' | 'halftone-anomalies' | 'issues-only';
+
+export type RenderResolutionDpi = 150 | 300;
 
 export interface SeparationCompositeOptions {
   visiblePlateIds: ReadonlySet<string>;

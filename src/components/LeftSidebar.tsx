@@ -1,7 +1,10 @@
-import { ChevronLeft, ChevronRight, FileText, Ruler } from 'lucide-react';
+import { ChevronLeft, ChevronRight, FileText, Flame, Ruler } from 'lucide-react';
+import { isArtworkPlateRole } from '../engine/plateClassifier';
 import {
+  DisplayOverlayMode,
   DocumentInspectionResult,
   PlateRole,
+  RenderResolutionDpi,
   RenderedPageImage,
   WhiteDisplayMode,
 } from '../engine/types';
@@ -14,12 +17,18 @@ interface LeftSidebarProps {
   isLoading: boolean;
   visiblePlateIds: ReadonlySet<string>;
   whiteDisplayMode: WhiteDisplayMode;
+  displayMode: DisplayOverlayMode;
+  halftonePlateFilter: string;
+  renderDpi: RenderResolutionDpi;
   onChangePage: (pageIndex: number) => void;
   onTogglePlate: (plateId: string) => void;
   onSetAllVisible: () => void;
   onSetArtworkOnly: () => void;
   onChangePlateRole: (plateId: string, role: PlateRole) => void;
   onChangeWhiteDisplayMode: (mode: WhiteDisplayMode) => void;
+  onChangeDisplayMode: (mode: DisplayOverlayMode) => void;
+  onChangeHalftonePlateFilter: (plateId: string) => void;
+  onChangeRenderDpi: (dpi: RenderResolutionDpi) => void;
 }
 
 function formatMm(value: number): string {
@@ -37,14 +46,21 @@ export function LeftSidebar({
   isLoading,
   visiblePlateIds,
   whiteDisplayMode,
+  displayMode,
+  halftonePlateFilter,
+  renderDpi,
   onChangePage,
   onTogglePlate,
   onSetAllVisible,
   onSetArtworkOnly,
   onChangePlateRole,
   onChangeWhiteDisplayMode,
+  onChangeDisplayMode,
+  onChangeHalftonePlateFilter,
+  onChangeRenderDpi,
 }: LeftSidebarProps) {
   const activePage = document?.pages[activePageIndex] ?? null;
+  const artworkPlates = (document?.plates ?? []).filter((p) => isArtworkPlateRole(p.role));
 
   return (
     <aside className="flex w-76 shrink-0 flex-col border-r border-slate-800 bg-slate-900/90">
@@ -173,15 +189,113 @@ export function LeftSidebar({
                   </span>
                 </div>
                 {renderedPage && (
-                  <div className="mt-1 flex items-center justify-between">
-                    <span className="text-slate-400">表示解像度</span>
-                    <span className="font-mono text-slate-300">
-                      {Math.round(renderedPage.effectiveDpi)} dpi
-                      {renderedPage.wasDownscaled ? '（自動調整）' : ''}
-                    </span>
+                  <div className="mt-1.5 space-y-1.5 border-t border-slate-800/80 pt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-400">表示解像度</span>
+                      <span className="font-mono text-slate-300">
+                        {Math.round(renderedPage.effectiveDpi)} dpi
+                        {renderedPage.wasDownscaled ? '（自動調整）' : ''}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {([150, 300] as const).map((dpi) => (
+                        <button
+                          key={dpi}
+                          type="button"
+                          disabled={isLoading}
+                          onClick={() => onChangeRenderDpi(dpi)}
+                          className={`cursor-pointer rounded border px-2 py-1 text-[10px] font-medium transition disabled:opacity-50 ${
+                            renderDpi === dpi
+                              ? 'border-sky-500 bg-sky-500/20 text-sky-200'
+                              : 'border-slate-700 bg-slate-800 text-slate-400 hover:text-slate-200'
+                          }`}
+                        >
+                          {dpi === 150 ? '150 DPI 標準' : '300 DPI 高精細'}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>
+            </div>
+          </section>
+        )}
+
+        {document && (
+          <section className="space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+              <Flame className="h-3.5 w-3.5 text-amber-400" />
+              <span>解析オーバーレイ表示</span>
+            </div>
+            <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-950/70 p-2.5 text-xs">
+              <div className="grid grid-cols-2 gap-1">
+                {(
+                  [
+                    ['normal', '通常表示'],
+                    ['tac-heatmap', 'TAC ヒートマップ'],
+                    ['halftone-anomalies', '網点異常'],
+                    ['issues-only', 'NG/警告マーカー'],
+                  ] as const
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => onChangeDisplayMode(mode)}
+                    className={`cursor-pointer rounded border px-2 py-1 text-[10px] font-medium transition ${
+                      displayMode === mode
+                        ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                        : 'border-slate-700 bg-slate-800/80 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {displayMode === 'tac-heatmap' && (
+                <div className="flex items-center justify-between rounded bg-slate-900/90 px-2 py-1 text-[10px] text-slate-300">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-amber-400" />
+                    85%〜上限
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="h-2 w-2 rounded-full bg-rose-500" />
+                    上限超過 ({document.appliedRuleConfig.maxTacPercent}%超)
+                  </span>
+                </div>
+              )}
+
+              {displayMode === 'halftone-anomalies' && (
+                <div className="space-y-1.5">
+                  <select
+                    value={halftonePlateFilter}
+                    onChange={(e) => onChangeHalftonePlateFilter(e.target.value)}
+                    aria-label="網点異常の対象版を絞り込み"
+                    className="w-full rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200"
+                  >
+                    <option value="all">すべての絵柄版 ({artworkPlates.length})</option>
+                    {artworkPlates.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} のみ
+                      </option>
+                    ))}
+                  </select>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 rounded bg-slate-900/90 px-2 py-1 text-[10px] text-slate-300">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-cyan-400" />
+                      ハイライト飛び
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-yellow-400" />
+                      0%落ち
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="h-2 w-2 rounded-full bg-pink-500" />
+                      シャドウ潰れ
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           </section>
         )}

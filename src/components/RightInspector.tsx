@@ -33,6 +33,9 @@ const CATEGORY_LABELS: Record<IssueCategory, string> = {
   color: 'カラー空間',
   plate: '版構成',
   overprint: '抜き型・白版・OP',
+  hairline: '細線・アウトライン',
+  tac: '総インキ量 (TAC)',
+  halftone: '網点（飛び/潰れ）',
 };
 
 const PT_TO_Q = 25.4 / 72 / 0.25; // 1 Q = 0.25 mm

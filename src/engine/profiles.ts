@@ -124,6 +124,7 @@ export const BUILT_IN_PROFILES: readonly CheckProfile[] = [
         ...DEFAULT_RULE_SEVERITIES,
         whiteKnockoutRisk: 'error',
         highlightDotTooLow: 'error',
+        gradientHardEdge: 'error',
       },
     },
   ),
@@ -148,6 +149,7 @@ export const BUILT_IN_PROFILES: readonly CheckProfile[] = [
       severities: {
         ...DEFAULT_RULE_SEVERITIES,
         highlightDotTooLow: 'error',
+        gradientHardEdge: 'error',
       },
     },
   ),

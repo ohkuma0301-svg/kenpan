@@ -49,17 +49,16 @@ async function renderPageBundle(
   bytes: Uint8Array,
   pageIndex: number,
   plates: PlateInfo[],
+  targetDpi: number,
+  precomputedSeparations?: PageSeparationData | null,
 ): Promise<{
   rendered: RenderedPageImage;
   separations: PageSeparationData;
   transfers: Transferable[];
 }> {
-  const rendered = await renderDocumentPage(bytes, pageIndex, {
-    targetDpi: DEFAULT_RENDER_DPI,
-  });
-  const separations = await renderPageSeparations(bytes, pageIndex, plates, {
-    targetDpi: DEFAULT_RENDER_DPI,
-  });
+  const rendered = await renderDocumentPage(bytes, pageIndex, { targetDpi });
+  const separations =
+    precomputedSeparations ?? (await renderPageSeparations(bytes, pageIndex, plates, { targetDpi }));
   const transfers: Transferable[] = [
     rendered.rgba.buffer,
     ...collectSeparationTransfers(separations),
@@ -99,8 +98,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 'inspect-and-render') {
       const bytes = new Uint8Array(req.buffer);
+      const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
       cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
 
+      let capturedSep: PageSeparationData | null = null;
       const result = await inspectDocument(
         {
           fileName: req.fileName,
@@ -108,8 +109,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           declaredSizeBytes: req.declaredSizeBytes,
           ruleConfig: req.ruleConfig,
         },
-        (progress) => {
-          postResponse({ id: req.id, type: 'progress', progress });
+        {
+          targetDpi: dpi,
+          captureSeparationPageIndex: req.pageIndex,
+          onCaptureSeparation: (sep) => {
+            capturedSep = sep;
+          },
+          onProgress: (progress) => {
+            postResponse({ id: req.id, type: 'progress', progress });
+          },
         },
       );
 
@@ -118,8 +126,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         type: 'progress',
         progress: {
           stage: 'rendering',
-          message: `ページ ${req.pageIndex + 1} のプレビューと分版データを生成しています...`,
-          percent: 85,
+          message: `ページ ${req.pageIndex + 1} のプレビュー画像を生成しています...`,
+          percent: 92,
         },
       });
 
@@ -127,6 +135,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         bytes,
         req.pageIndex,
         result.plates,
+        dpi,
+        capturedSep,
       );
 
       postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
@@ -135,7 +145,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 're-inspect') {
       const doc = requireCachedDocument();
+      const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
 
+      let capturedSep: PageSeparationData | null = null;
       const result = await inspectDocument(
         {
           fileName: doc.fileName,
@@ -144,8 +156,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           ruleConfig: req.ruleConfig,
           plateRoleOverrides: req.plateRoleOverrides,
         },
-        (progress) => {
-          postResponse({ id: req.id, type: 'progress', progress });
+        {
+          targetDpi: dpi,
+          captureSeparationPageIndex: req.pageIndex,
+          onCaptureSeparation: (sep) => {
+            capturedSep = sep;
+          },
+          onProgress: (progress) => {
+            postResponse({ id: req.id, type: 'progress', progress });
+          },
         },
       );
 
@@ -154,6 +173,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         doc.bytes,
         safePageIndex,
         result.plates,
+        dpi,
+        safePageIndex === req.pageIndex ? capturedSep : null,
       );
 
       postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
@@ -162,13 +183,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 'render-page') {
       const doc = requireCachedDocument();
+      const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
 
       postResponse({
         id: req.id,
         type: 'progress',
         progress: {
           stage: 'rendering',
-          message: `ページ ${req.pageIndex + 1} のプレビューと分版データを生成しています...`,
+          message: `ページ ${req.pageIndex + 1} を ${dpi} DPI でレンダリングしています...`,
           percent: 55,
         },
       });
@@ -177,6 +199,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         doc.bytes,
         req.pageIndex,
         req.plates,
+        dpi,
       );
 
       postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);

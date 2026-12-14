@@ -42,7 +42,12 @@ describe('チケット 02: 基本構造プリフライト検査（検版エン�
     expect(result.plates.length).toBe(9);
     expect(ruleIds).toContain('plate-count-exceeded');
     expect(result.summary.errorCount + result.summary.warningCount).toBeGreaterThan(0);
-    expect(result.summary.okCount).toBe(0);
+    const passedCategories = result.summary.passedChecks.map((c) => c.category);
+    expect(passedCategories).not.toContain('geometry');
+    expect(passedCategories).not.toContain('font');
+    expect(passedCategories).not.toContain('image');
+    expect(passedCategories).not.toContain('color');
+    expect(passedCategories).not.toContain('plate');
   });
 
   it('BleedBox が未設定の PDF は bleed-missing 警告を出し、問題のない他カテゴリは OK として集計される', async () => {

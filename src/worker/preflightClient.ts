@@ -6,6 +6,7 @@ import {
   PlateRoleOverrides,
   PreflightError,
   PreflightRuleConfig,
+  RenderResolutionDpi,
   RenderedPageImage,
 } from '../engine/types';
 import { validateFileSize } from '../engine/validation';
@@ -113,6 +114,7 @@ export class PreflightWorkerClient {
     file: File,
     ruleConfig: PreflightRuleConfig,
     onProgress?: (progress: InspectionProgress) => void,
+    targetDpi?: RenderResolutionDpi,
   ): Promise<InspectAndRenderOutput> {
     validateFileSize(file.size);
     const buffer = await file.arrayBuffer();
@@ -124,6 +126,7 @@ export class PreflightWorkerClient {
         declaredSizeBytes: file.size,
         pageIndex: 0,
         ruleConfig,
+        targetDpi,
       },
       [buffer],
       onProgress,
@@ -135,6 +138,7 @@ export class PreflightWorkerClient {
     ruleConfig: PreflightRuleConfig,
     plateRoleOverrides: PlateRoleOverrides,
     onProgress?: (progress: InspectionProgress) => void,
+    targetDpi?: RenderResolutionDpi,
   ): Promise<InspectAndRenderOutput> {
     return this.sendRequest<InspectAndRenderOutput>(
       {
@@ -142,6 +146,7 @@ export class PreflightWorkerClient {
         pageIndex,
         ruleConfig,
         plateRoleOverrides,
+        targetDpi,
       },
       [],
       onProgress,
@@ -152,12 +157,14 @@ export class PreflightWorkerClient {
     pageIndex: number,
     plates: PlateInfo[],
     onProgress?: (progress: InspectionProgress) => void,
+    targetDpi?: RenderResolutionDpi,
   ): Promise<RenderPageOutput> {
     return this.sendRequest<RenderPageOutput>(
       {
         type: 'render-page',
         pageIndex,
         plates,
+        targetDpi,
       },
       [],
       onProgress,

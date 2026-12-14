@@ -13,6 +13,11 @@ import {
 } from 'lucide-react';
 import { compositeSeparations, sampleSeparationsAt } from '../engine/separationComposite';
 import {
+  buildHalftoneOverlayRgba,
+  buildTacHeatmapRgba,
+} from '../engine/tacHalftoneAnalyzer';
+import {
+  DisplayOverlayMode,
   EyedropperSample,
   InspectionProgress,
   PageGeometry,
@@ -20,6 +25,7 @@ import {
   PlateInfo,
   PreflightError,
   PreflightIssue,
+  PreflightRuleConfig,
   RenderedPageImage,
   WhiteDisplayMode,
 } from '../engine/types';
@@ -29,8 +35,11 @@ interface PreviewCanvasProps {
   renderedPage: RenderedPageImage | null;
   separations: PageSeparationData | null;
   plates: PlateInfo[];
+  ruleConfig: PreflightRuleConfig;
   visiblePlateIds: ReadonlySet<string>;
   whiteDisplayMode: WhiteDisplayMode;
+  displayMode: DisplayOverlayMode;
+  halftonePlateFilter: string;
   pageIssues: PreflightIssue[];
   selectedIssue: PreflightIssue | null;
   focusRequestSeq: number;
@@ -73,8 +82,11 @@ export function PreviewCanvas({
   renderedPage,
   separations,
   plates,
+  ruleConfig,
   visiblePlateIds,
   whiteDisplayMode,
+  displayMode,
+  halftonePlateFilter,
   pageIssues,
   selectedIssue,
   focusRequestSeq,
@@ -85,6 +97,7 @@ export function PreviewCanvas({
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragCounterRef = useRef(0);
 
   const [viewport, setViewport] = useState<ViewportState>({ scale: 1, x: 0, y: 0 });
@@ -170,6 +183,59 @@ export function PreviewCanvas({
       ),
     );
   }, [activePixels]);
+
+  // TAC ヒートマップ / 網点異常オーバーレイ画像
+  const analysisOverlay = useMemo<{
+    width: number;
+    height: number;
+    rgba: Uint8ClampedArray;
+  } | null>(() => {
+    if (!separations || !pageGeometry) return null;
+    if (displayMode === 'tac-heatmap') {
+      return {
+        width: separations.width,
+        height: separations.height,
+        rgba: buildTacHeatmapRgba(separations, plates, pageGeometry, ruleConfig),
+      };
+    }
+    if (displayMode === 'halftone-anomalies') {
+      return {
+        width: separations.width,
+        height: separations.height,
+        rgba: buildHalftoneOverlayRgba(
+          separations,
+          plates,
+          pageGeometry,
+          ruleConfig,
+          halftonePlateFilter === 'all' ? undefined : halftonePlateFilter,
+        ),
+      };
+    }
+    return null;
+  }, [separations, pageGeometry, displayMode, plates, ruleConfig, halftonePlateFilter]);
+
+  useEffect(() => {
+    const overlayCanvas = overlayCanvasRef.current;
+    if (!overlayCanvas) return;
+    if (!analysisOverlay) {
+      const ctx = overlayCanvas.getContext('2d');
+      ctx?.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      return;
+    }
+    overlayCanvas.width = analysisOverlay.width;
+    overlayCanvas.height = analysisOverlay.height;
+    const ctx = overlayCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.putImageData(
+      new ImageData(
+        new Uint8ClampedArray(analysisOverlay.rgba),
+        analysisOverlay.width,
+        analysisOverlay.height,
+      ),
+      0,
+      0,
+    );
+  }, [analysisOverlay]);
 
   // キャンバス描画
   useEffect(() => {
@@ -536,6 +602,13 @@ export function PreviewCanvas({
               draggable={false}
             />
 
+            <canvas
+              ref={overlayCanvasRef}
+              className={`pointer-events-none absolute inset-0 h-full w-full ${
+                analysisOverlay ? 'block' : 'hidden'
+              }`}
+            />
+
             <svg
               className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
               viewBox={`0 0 ${activePixels.width} ${activePixels.height}`}
@@ -566,7 +639,7 @@ export function PreviewCanvas({
               )}
 
               {/* 指摘箇所ハイライト */}
-              {showIssueMarkers &&
+              {(showIssueMarkers || displayMode === 'issues-only') &&
                 pageIssues.map((issue) => {
                   if (!issue.bboxPt) return null;
                   const isSelected = selectedIssue?.id === issue.id;

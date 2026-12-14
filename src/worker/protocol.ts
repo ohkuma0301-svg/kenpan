@@ -6,6 +6,7 @@ import {
   PlateRoleOverrides,
   PreflightErrorCode,
   PreflightRuleConfig,
+  RenderResolutionDpi,
   RenderedPageImage,
 } from '../engine/types';
 
@@ -18,6 +19,7 @@ export type WorkerRequest =
       declaredSizeBytes: number;
       pageIndex: number;
       ruleConfig: PreflightRuleConfig;
+      targetDpi?: RenderResolutionDpi;
     }
   | {
       id: number;
@@ -25,12 +27,14 @@ export type WorkerRequest =
       pageIndex: number;
       ruleConfig: PreflightRuleConfig;
       plateRoleOverrides: PlateRoleOverrides;
+      targetDpi?: RenderResolutionDpi;
     }
   | {
       id: number;
       type: 'render-page';
       pageIndex: number;
       plates: PlateInfo[];
+      targetDpi?: RenderResolutionDpi;
     }
   | {
       id: number;

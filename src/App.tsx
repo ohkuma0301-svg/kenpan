@@ -7,6 +7,7 @@ import { RightInspector, TextUnitMode } from './components/RightInspector';
 import { BUILT_IN_PROFILES } from './engine/profiles';
 import {
   CheckProfile,
+  DisplayOverlayMode,
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
@@ -14,6 +15,7 @@ import {
   PlateRoleOverrides,
   PreflightError,
   PreflightIssue,
+  RenderResolutionDpi,
   RenderedPageImage,
   WhiteDisplayMode,
 } from './engine/types';
@@ -42,6 +44,9 @@ export function App() {
   const [separations, setSeparations] = useState<PageSeparationData | null>(null);
   const [visiblePlateIds, setVisiblePlateIds] = useState<Set<string>>(new Set());
   const [whiteDisplayMode, setWhiteDisplayMode] = useState<WhiteDisplayMode>('normal');
+  const [displayMode, setDisplayMode] = useState<DisplayOverlayMode>('normal');
+  const [halftonePlateFilter, setHalftonePlateFilter] = useState<string>('all');
+  const [renderDpi, setRenderDpi] = useState<RenderResolutionDpi>(150);
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [focusRequestSeq, setFocusRequestSeq] = useState(0);
   const [textUnitMode, setTextUnitMode] = useState<TextUnitMode>('pt');
@@ -83,6 +88,7 @@ export function App() {
       profile: CheckProfile,
       overrides: PlateRoleOverrides,
       pageIndex: number,
+      targetDpi: RenderResolutionDpi = renderDpi,
     ) => {
       const client = clientRef.current;
       if (!client) return;
@@ -95,6 +101,7 @@ export function App() {
           profile.rules,
           overrides,
           (p) => setProgress(p),
+          targetDpi,
         );
         setDocumentResult(result);
         setRenderedPage(rendered);
@@ -124,7 +131,7 @@ export function App() {
         setProgress(null);
       }
     },
-    [],
+    [renderDpi],
   );
 
   const handleSelectFile = useCallback(
@@ -147,6 +154,7 @@ export function App() {
           file,
           activeProfile.rules,
           (p) => setProgress(p),
+          150,
         );
         setDocumentResult(result);
         setActivePageIndex(0);
@@ -154,6 +162,9 @@ export function App() {
         setSeparations(sepData);
         setVisiblePlateIds(new Set(result.plates.map((p) => p.id)));
         setWhiteDisplayMode('normal');
+        setDisplayMode('normal');
+        setHalftonePlateFilter('all');
+        setRenderDpi(150);
       } catch (err) {
         await client.clearDocument().catch(() => {});
         setDocumentResult(null);
@@ -248,6 +259,7 @@ export function App() {
           pageIndex,
           documentResult.plates,
           (p) => setProgress(p),
+          renderDpi,
         );
         setActivePageIndex(pageIndex);
         setRenderedPage(rendered);
@@ -261,7 +273,17 @@ export function App() {
         setProgress(null);
       }
     },
-    [documentResult],
+    [documentResult, renderDpi],
+  );
+
+  const handleChangeRenderDpi = useCallback(
+    (nextDpi: RenderResolutionDpi) => {
+      setRenderDpi(nextDpi);
+      if (documentResult) {
+        void runReInspect(activeProfile, plateRoleOverrides, activePageIndex, nextDpi);
+      }
+    },
+    [documentResult, activeProfile, plateRoleOverrides, activePageIndex, runReInspect],
   );
 
   const handleClearDocument = useCallback(async () => {
@@ -368,20 +390,29 @@ export function App() {
           isLoading={isLoading}
           visiblePlateIds={visiblePlateIds}
           whiteDisplayMode={whiteDisplayMode}
+          displayMode={displayMode}
+          halftonePlateFilter={halftonePlateFilter}
+          renderDpi={renderDpi}
           onChangePage={handleChangePage}
           onTogglePlate={handleTogglePlate}
           onSetAllVisible={handleSetAllVisible}
           onSetArtworkOnly={handleSetArtworkOnly}
           onChangePlateRole={handleChangePlateRole}
           onChangeWhiteDisplayMode={setWhiteDisplayMode}
+          onChangeDisplayMode={setDisplayMode}
+          onChangeHalftonePlateFilter={setHalftonePlateFilter}
+          onChangeRenderDpi={handleChangeRenderDpi}
         />
         <PreviewCanvas
           pageGeometry={activePageGeometry}
           renderedPage={renderedPage}
           separations={separations}
           plates={documentResult?.plates ?? []}
+          ruleConfig={documentResult?.appliedRuleConfig ?? activeProfile.rules}
           visiblePlateIds={visiblePlateIds}
           whiteDisplayMode={whiteDisplayMode}
+          displayMode={displayMode}
+          halftonePlateFilter={halftonePlateFilter}
           pageIssues={pageIssues}
           selectedIssue={selectedIssue}
           focusRequestSeq={focusRequestSeq}

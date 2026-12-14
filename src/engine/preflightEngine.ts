@@ -1,5 +1,6 @@
 import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
 import { EskoInkEntry, extractEskoInksFromDocument } from './eskoXmp';
+import { analyzePageHairlinesAndThinPaths } from './hairlineAnalyzer';
 import { analyzePageOverprintAndSpecialPlates } from './overprintAnalyzer';
 import { RawPlateRecord, classifyPlate, mergePlateRecord } from './plateClassifier';
 import {
@@ -8,7 +9,9 @@ import {
   sortPlates,
 } from './plateEvaluation';
 import { mergeRuleConfig } from './profiles';
+import { renderPageSeparationsFromDoc } from './separationRenderer';
 import { analyzePageStructure } from './structureAnalyzer';
+import { analyzePageTacAndHalftone } from './tacHalftoneAnalyzer';
 import {
   BoxRectPt,
   DEFAULT_MAX_TOTAL_PIXELS,
@@ -17,6 +20,7 @@ import {
   InspectionInput,
   InspectionProgress,
   PageGeometry,
+  PageSeparationData,
   PreflightError,
   PreflightIssue,
   RenderPageOptions,
@@ -32,6 +36,11 @@ export { parseEskoInksFromXmp } from './eskoXmp';
 export { buildInspectionSummary, reapplyPlateRoles } from './plateEvaluation';
 export { compositeSeparations, sampleSeparationsAt } from './separationComposite';
 export { renderPageSeparations } from './separationRenderer';
+export {
+  analyzePageTacAndHalftone,
+  buildHalftoneOverlayRgba,
+  buildTacHeatmapRgba,
+} from './tacHalftoneAnalyzer';
 
 const MM_PER_PT = 25.4 / 72;
 const AI_NO_PDF_COMPAT_MARKERS = [
@@ -212,13 +221,26 @@ export function computePageRenderScale(
   return { effectiveDpi, scale, wasDownscaled, width, height };
 }
 
+export interface InspectDocumentOptions {
+  onProgress?: (progress: InspectionProgress) => void;
+  /** 指定ページの分版データを呼び出し元へ再利用受け渡しする（2 重レンダリング回避） */
+  captureSeparationPageIndex?: number;
+  onCaptureSeparation?: (sepData: PageSeparationData) => void;
+  targetDpi?: number;
+}
+
 /**
  * 検版エンジン主シーム: PDF / PDF 互換 .ai を検証・解析し、寸法・版分類・プリフライト指摘・サマリーを返す。
  */
 export async function inspectDocument(
   input: InspectionInput,
-  onProgress?: (progress: InspectionProgress) => void,
+  onProgressOrOptions?: ((progress: InspectionProgress) => void) | InspectDocumentOptions,
 ): Promise<DocumentInspectionResult> {
+  const opts: InspectDocumentOptions =
+    typeof onProgressOrOptions === 'function'
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {});
+  const onProgress = opts.onProgress;
   onProgress?.({
     stage: 'validating',
     message: 'ファイル形式とサイズを検証しています...',
@@ -291,7 +313,7 @@ export async function inspectDocument(
       ),
     );
 
-    // 版分類が確定したうえで、抜き型・白版・オーバープリント・リッチブラックを全ページ解析する
+    // 版分類が確定したうえで、抜き型・白版・オーバープリントおよび最小線幅・アウトライン済み細線を全ページ解析する
     for (let i = 0; i < pageCount; i += 1) {
       const page = pdfDoc.loadPage(i);
       try {
@@ -302,6 +324,34 @@ export async function inspectDocument(
           ruleConfig,
         );
         allIssues.push(...opIssues);
+
+        const hairlineIssues = analyzePageHairlinesAndThinPaths(
+          page,
+          pages[i],
+          classifiedPlates,
+          ruleConfig,
+        );
+        allIssues.push(...hairlineIssues);
+
+        // 分版ラスタライズ解析（TAC 超過・網点異常 3 種）
+        onProgress?.({
+          stage: 'analyzing-pages',
+          message: `ページ ${i + 1} / ${pageCount} の総インキ量・網点を解析しています...`,
+          percent: 75 + Math.round(((i + 1) / pageCount) * 15),
+        });
+        const sepData = renderPageSeparationsFromDoc(pdfDoc, i, classifiedPlates, {
+          targetDpi: opts.targetDpi ?? DEFAULT_RENDER_DPI,
+        });
+        const tacHalftoneIssues = analyzePageTacAndHalftone(
+          sepData,
+          pages[i],
+          classifiedPlates,
+          ruleConfig,
+        );
+        allIssues.push(...tacHalftoneIssues);
+        if (opts.captureSeparationPageIndex === i) {
+          opts.onCaptureSeparation?.(sepData);
+        }
       } finally {
         page.destroy();
       }

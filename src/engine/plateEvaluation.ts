@@ -104,6 +104,21 @@ const CHECK_CATEGORY_OK_META: Array<{
     title: '抜き型・白版・オーバープリント OK',
     detail: '抜き型・白版・スミ 100%・リッチブラックに関する設定不備は検出されませんでした。',
   },
+  {
+    category: 'hairline',
+    title: '最小線幅・アウトライン細線 OK',
+    detail: '基準未満のヘアラインや潰れリスクのある極細パスは検出されませんでした。',
+  },
+  {
+    category: 'tac',
+    title: '総インキ量（TAC）OK',
+    detail: '検査エリア内の絵柄版合算インキ量は上限以内に収まっています。',
+  },
+  {
+    category: 'halftone',
+    title: '網点（ハイライト・0% 落ち・シャドウ）OK',
+    detail: 'ハイライト飛び・0% 落ちハードエッジ・シャドウ潰れは検出されませんでした。',
+  },
 ];
 
 export function buildInspectionSummary(

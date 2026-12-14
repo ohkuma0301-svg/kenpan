@@ -51,9 +51,10 @@ const SEVERITY_ITEMS: Array<{ key: keyof RuleSeverityMap; label: string }> = [
   { key: 'whiteKnockoutRisk', label: '白版のノックアウト設定不備' },
   { key: 'blackOverprintOff', label: 'スミ 100% オーバープリント未設定' },
   { key: 'richBlackSmallObject', label: '極小文字・細線のリッチブラック' },
-  { key: 'hairlineStroke', label: '最小線幅未満（ヘアライン）' },
+  { key: 'hairlineStroke', label: '最小線幅未満（ヘアライン・細線）' },
   { key: 'tacExceeded', label: '総インキ量 (TAC) 超過' },
   { key: 'highlightDotTooLow', label: 'ハイライト網点飛びリスク' },
+  { key: 'gradientHardEdge', label: 'グラデーション 0% 落ち（ハードエッジ）' },
   { key: 'shadowDotTooHigh', label: 'シャドウ網点潰れリスク' },
 ];
 
