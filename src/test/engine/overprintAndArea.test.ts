@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BUILT_IN_PROFILES, inspectDocument } from '../../engine/preflightEngine';
 import {
+  createAdvancedOverprintEdgePdf,
   createCustomSpotLinePdf,
   createOutsideTrimOnlyIssuesPdf,
   createOverprintIssuesPdf,
@@ -85,5 +86,18 @@ describe('チケット 05: 検査エリア限定・抜き型・白版・オー�
       plateRoleOverrides: { 'spot:CustomSpot_X': 'white' },
     });
     expect(asWhite.issues.some((i) => i.ruleId === 'white-knockout-risk')).toBe(true);
+  });
+
+  it('抜き型レイヤー内の非特色 CMYK・DeviceCMYK スミ細線の OPM=0・Form XObject 内の抜き型 OP 漏れをすべて検出する', async () => {
+    const bytes = createAdvancedOverprintEdgePdf();
+    const result = await inspectDocument({ fileName: 'advanced-op.pdf', bytes });
+
+    const ruleIds = result.issues.map((i) => i.ruleId);
+    expect(ruleIds).toContain('dieline-not-spot');
+    expect(ruleIds).toContain('black-overprint-off');
+    expect(ruleIds).toContain('dieline-overprint-off');
+
+    const opmIssue = result.issues.find((i) => i.ruleId === 'black-overprint-off');
+    expect(opmIssue?.measuredValue).toContain('OPM=0');
   });
 });

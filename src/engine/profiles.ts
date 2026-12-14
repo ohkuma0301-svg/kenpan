@@ -222,7 +222,11 @@ const VALID_PRINT_METHODS = new Set<PrintMethod>([
 ]);
 const VALID_SEVERITIES = new Set<RuleSeveritySetting>(['error', 'warning', 'off']);
 
-function assertPositiveOrZeroNumber(
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertNumberInRange(
   value: unknown,
   label: string,
   min: number,
@@ -241,11 +245,11 @@ function validateStringArray(value: unknown, label: string): string[] {
   return value.map((v) => v.trim()).filter(Boolean);
 }
 
-function validateRuleConfig(raw: unknown): PreflightRuleConfig {
-  if (!raw || typeof raw !== 'object') {
+export function validateRuleConfig(raw: unknown): PreflightRuleConfig {
+  if (!isPlainObject(raw)) {
     throw new Error('プロファイルの rules 定義が不正です。');
   }
-  const obj = raw as Record<string, unknown>;
+  const obj = raw;
   const merged = cloneRuleConfig(DEFAULT_RULE_CONFIG);
 
   const numericSpecs: Array<[keyof PreflightRuleConfig, string, number, number]> = [
@@ -266,7 +270,7 @@ function validateRuleConfig(raw: unknown): PreflightRuleConfig {
 
   for (const [key, label, min, max] of numericSpecs) {
     if (obj[key] !== undefined) {
-      (merged as unknown as Record<string, unknown>)[key] = assertPositiveOrZeroNumber(
+      (merged as unknown as Record<string, unknown>)[key] = assertNumberInRange(
         obj[key],
         label,
         min,
@@ -276,10 +280,10 @@ function validateRuleConfig(raw: unknown): PreflightRuleConfig {
   }
 
   if (obj.severities !== undefined) {
-    if (!obj.severities || typeof obj.severities !== 'object') {
+    if (!isPlainObject(obj.severities)) {
       throw new Error('重要度設定（severities）の形式が不正です。');
     }
-    const sevObj = obj.severities as Record<string, unknown>;
+    const sevObj = obj.severities;
     for (const key of Object.keys(DEFAULT_RULE_SEVERITIES) as Array<keyof RuleSeverityMap>) {
       if (sevObj[key] !== undefined) {
         if (!VALID_SEVERITIES.has(sevObj[key] as RuleSeveritySetting)) {
@@ -291,10 +295,10 @@ function validateRuleConfig(raw: unknown): PreflightRuleConfig {
   }
 
   if (obj.keywordRules !== undefined) {
-    if (!obj.keywordRules || typeof obj.keywordRules !== 'object') {
+    if (!isPlainObject(obj.keywordRules)) {
       throw new Error('特殊版キーワード設定（keywordRules）の形式が不正です。');
     }
-    const kwObj = obj.keywordRules as Record<string, unknown>;
+    const kwObj = obj.keywordRules;
     if (kwObj.white !== undefined) {
       merged.keywordRules.white = validateStringArray(kwObj.white, '白版キーワード');
     }
@@ -339,11 +343,11 @@ export function parseProfilesFromJson(
     throw new Error('JSON の構文が不正なため読み込めませんでした。ファイル内容をご確認ください。');
   }
 
-  if (!raw || typeof raw !== 'object') {
+  if (!isPlainObject(raw)) {
     throw new Error('プロファイル JSON のルート構造が不正です。');
   }
 
-  const root = raw as Record<string, unknown>;
+  const root = raw;
   if (root.schemaVersion !== PROFILE_EXPORT_SCHEMA_VERSION) {
     throw new Error(
       `対応していないスキーマバージョンです（取得: ${String(root.schemaVersion)}、対応: ${PROFILE_EXPORT_SCHEMA_VERSION}）。`,
@@ -359,10 +363,10 @@ export function parseProfilesFromJson(
   const renamed: Array<{ original: string; renamed: string }> = [];
 
   for (const item of root.profiles) {
-    if (!item || typeof item !== 'object') {
+    if (!isPlainObject(item)) {
       throw new Error('プロファイル配列内に不正な要素が含まれています。');
     }
-    const rec = item as Record<string, unknown>;
+    const rec = item;
     if (typeof rec.name !== 'string' || !rec.name.trim()) {
       throw new Error('プロファイル名が空の項目が含まれています。');
     }

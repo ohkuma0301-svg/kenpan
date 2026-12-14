@@ -31,12 +31,40 @@ describe('チケット 04: 4 標準プリセットとカスタムプロファイ
     expect(corrugated.rules.minLineWidthMm).toBeGreaterThan(gravure.rules.minLineWidthMm);
   });
 
-  it('同一テスト PDF に対してプロファイルと重要度（NG / 警告 / OFF）を切り替えると判定結果が変化する', async () => {
+  it('同一テスト PDF に対して 4 標準プリセットすべてとカスタムプロファイルを切り替えると基準に応じて判定結果が変化する', async () => {
     const bytes = createStructureIssuesPdf();
-    const offset = BUILT_IN_PROFILES.find((p) => p.printMethod === 'offset')!;
     const gravure = BUILT_IN_PROFILES.find((p) => p.printMethod === 'gravure')!;
+    const flexoFilm = BUILT_IN_PROFILES.find((p) => p.printMethod === 'flexo-film')!;
+    const flexoCorrugated = BUILT_IN_PROFILES.find((p) => p.printMethod === 'flexo-corrugated')!;
+    const offset = BUILT_IN_PROFILES.find((p) => p.printMethod === 'offset')!;
 
-    // オフセット標準（上限 6 版・塗り足し 3mm）では 9 版超過 & 塗り足し不足 NG
+    // 1. グラビア（上限 9 版）→ 9 版は上限内なので版数超過なし
+    const gravureResult = await inspectDocument({
+      fileName: 'issues.pdf',
+      bytes,
+      ruleConfig: gravure.rules,
+    });
+    expect(gravureResult.issues.some((i) => i.ruleId === 'plate-count-exceeded')).toBe(false);
+
+    // 2. フレキソ軟包装（上限 8 版）→ 9 版で版数超過あり
+    const flexoFilmResult = await inspectDocument({
+      fileName: 'issues.pdf',
+      bytes,
+      ruleConfig: flexoFilm.rules,
+    });
+    expect(flexoFilmResult.issues.some((i) => i.ruleId === 'plate-count-exceeded')).toBe(true);
+
+    // 3. フレキソ段ボール（塗り足し 5mm / 上限 4 版）→ 塗り足し基準 5.0 mm・版数上限 4 版が反映される
+    const corrugatedResult = await inspectDocument({
+      fileName: 'issues.pdf',
+      bytes,
+      ruleConfig: flexoCorrugated.rules,
+    });
+    const corrugatedBleed = corrugatedResult.issues.find((i) => i.ruleId === 'bleed-insufficient');
+    expect(corrugatedBleed?.thresholdValue).toContain('5.0 mm');
+    expect(corrugatedResult.issues.some((i) => i.ruleId === 'plate-count-exceeded')).toBe(true);
+
+    // 4. オフセット標準（上限 6 版・塗り足し 3mm）→ 9 版超過 & 塗り足し不足 NG
     const offsetResult = await inspectDocument({
       fileName: 'issues.pdf',
       bytes,
@@ -45,7 +73,7 @@ describe('チケット 04: 4 標準プリセットとカスタムプロファイ
     expect(offsetResult.issues.some((i) => i.ruleId === 'plate-count-exceeded')).toBe(true);
     expect(offsetResult.issues.some((i) => i.ruleId === 'bleed-insufficient')).toBe(true);
 
-    // グラビア標準を複製してカスタム化: 上限版数 10 版、RGB 混在を OFF、低解像度画像を warning へ変更
+    // 5. グラビア標準を複製してカスタム化: 上限版数 10 版、RGB 混在を OFF、低解像度画像を warning へ変更
     const custom = duplicateProfile(gravure, '自社グラビア工場A');
     expect(custom.isBuiltIn).toBe(false);
     custom.rules.maxPlateCount = 10;
@@ -106,5 +134,14 @@ describe('チケット 04: 4 標準プリセットとカスタムプロファイ
         BUILT_IN_PROFILES,
       ),
     ).toThrow();
+    expect(() =>
+      parseProfilesFromJson(
+        JSON.stringify({
+          schemaVersion: 1,
+          profiles: [{ name: '配列ルール不正', printMethod: 'gravure', rules: [] }],
+        }),
+        BUILT_IN_PROFILES,
+      ),
+    ).toThrow(/rules/);
   });
 });

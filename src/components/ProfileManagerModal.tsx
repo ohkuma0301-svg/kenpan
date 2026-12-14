@@ -17,6 +17,7 @@ import {
   duplicateProfile,
   exportProfilesToJson,
   parseProfilesFromJson,
+  validateRuleConfig,
 } from '../engine/profiles';
 import {
   CheckProfile,
@@ -29,7 +30,7 @@ interface ProfileManagerModalProps {
   profiles: CheckProfile[];
   activeProfileId: string;
   onClose: () => void;
-  onSaveCustomProfile: (profile: CheckProfile) => Promise<void>;
+  onSaveCustomProfile: (profile: CheckProfile, applyImmediately?: boolean) => Promise<void>;
   onDeleteCustomProfile: (profileId: string) => Promise<void>;
   onImportCustomProfiles: (profiles: CheckProfile[]) => Promise<void>;
   onSelectActiveProfile: (profileId: string) => void;
@@ -118,24 +119,31 @@ export function ProfileManagerModal({
       return;
     }
 
-    const toSave: CheckProfile = {
-      ...draft,
-      name: trimmedName,
-      rules: {
+    try {
+      const validatedRules = validateRuleConfig({
         ...draft.rules,
         keywordRules: {
           white: parseKeywordList(whiteKwText),
           dieline: parseKeywordList(dielineKwText),
           varnish: parseKeywordList(varnishKwText),
         },
-      },
-    };
-    await onSaveCustomProfile(toSave);
-    onSelectActiveProfile(toSave.id);
-    setNotice({
-      type: 'success',
-      text: `「${toSave.name}」を保存し、現在のチェックプロファイルとして適用しました。`,
-    });
+      });
+      const toSave: CheckProfile = {
+        ...draft,
+        name: trimmedName,
+        rules: validatedRules,
+      };
+      await onSaveCustomProfile(toSave, true);
+      setNotice({
+        type: 'success',
+        text: `「${toSave.name}」を保存し、現在のチェックプロファイルとして適用しました。`,
+      });
+    } catch (err) {
+      setNotice({
+        type: 'error',
+        text: err instanceof Error ? err.message : '入力値に誤りがあるため保存できませんでした。',
+      });
+    }
   };
 
   const handleDelete = async () => {
@@ -402,6 +410,7 @@ export function ProfileManagerModal({
                       ['maxPlateCount', '印刷版数上限 (版)', 1],
                       ['richBlackTextMaxPt', 'リッチブラック文字上限 (pt)', 0.5],
                       ['richBlackLineMaxMm', 'リッチブラック線幅上限 (mm)', 0.05],
+                      ['blackOverprintMaxPt', 'スミ OP 対象文字上限 (pt)', 0.5],
                     ] as const
                   ).map(([key, label, step]) => (
                     <label key={key} className="space-y-1">

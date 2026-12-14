@@ -12,9 +12,24 @@ import {
 } from '../engine/preflightEngine';
 import { WorkerRequest, WorkerResponse } from './protocol';
 
-let cachedBytes: Uint8Array | null = null;
-let cachedFileName = '';
-let cachedDeclaredSize = 0;
+interface CachedDocument {
+  bytes: Uint8Array;
+  fileName: string;
+  declaredSize: number;
+}
+
+let cachedDoc: CachedDocument | null = null;
+
+function requireCachedDocument(): CachedDocument {
+  if (!cachedDoc) {
+    throw new PreflightError(
+      'NO_DOCUMENT_LOADED',
+      '現在読み込まれているドキュメントがありません。',
+      'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
+    );
+  }
+  return cachedDoc;
+}
 
 function postResponse(message: WorkerResponse, transfer: Transferable[] = []): void {
   self.postMessage(message, transfer);
@@ -77,18 +92,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
   try {
     if (req.type === 'clear-document') {
-      cachedBytes = null;
-      cachedFileName = '';
-      cachedDeclaredSize = 0;
+      cachedDoc = null;
       postResponse({ id: req.id, type: 'cleared' });
       return;
     }
 
     if (req.type === 'inspect-and-render') {
       const bytes = new Uint8Array(req.buffer);
-      cachedBytes = bytes;
-      cachedFileName = req.fileName;
-      cachedDeclaredSize = req.declaredSizeBytes;
+      cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
 
       const result = await inspectDocument(
         {
@@ -123,19 +134,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (req.type === 're-inspect') {
-      if (!cachedBytes) {
-        throw new PreflightError(
-          'NO_DOCUMENT_LOADED',
-          '現在読み込まれているドキュメントがありません。',
-          'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
-        );
-      }
+      const doc = requireCachedDocument();
 
       const result = await inspectDocument(
         {
-          fileName: cachedFileName,
-          bytes: cachedBytes,
-          declaredSizeBytes: cachedDeclaredSize,
+          fileName: doc.fileName,
+          bytes: doc.bytes,
+          declaredSizeBytes: doc.declaredSize,
           ruleConfig: req.ruleConfig,
           plateRoleOverrides: req.plateRoleOverrides,
         },
@@ -146,7 +151,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
       const safePageIndex = Math.max(0, Math.min(req.pageIndex, result.pageCount - 1));
       const { rendered, separations, transfers } = await renderPageBundle(
-        cachedBytes,
+        doc.bytes,
         safePageIndex,
         result.plates,
       );
@@ -156,13 +161,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (req.type === 'render-page') {
-      if (!cachedBytes) {
-        throw new PreflightError(
-          'NO_DOCUMENT_LOADED',
-          '現在読み込まれているドキュメントがありません。',
-          'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
-        );
-      }
+      const doc = requireCachedDocument();
 
       postResponse({
         id: req.id,
@@ -175,7 +174,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       });
 
       const { rendered, separations, transfers } = await renderPageBundle(
-        cachedBytes,
+        doc.bytes,
         req.pageIndex,
         req.plates,
       );
@@ -184,9 +183,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
   } catch (err) {
     if (req.type === 'inspect-and-render') {
-      cachedBytes = null;
-      cachedFileName = '';
-      cachedDeclaredSize = 0;
+      cachedDoc = null;
     }
     postResponse(serializeError(req.id, err));
   }

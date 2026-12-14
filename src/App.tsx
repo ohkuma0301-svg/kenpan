@@ -195,13 +195,18 @@ export function App() {
   );
 
   const handleSaveCustomProfile = useCallback(
-    async (profile: CheckProfile) => {
+    async (profile: CheckProfile, applyImmediately = false) => {
       await saveCustomProfile(profile);
       setCustomProfiles((prev) => {
         const exists = prev.some((p) => p.id === profile.id);
         return exists ? prev.map((p) => (p.id === profile.id ? profile : p)) : [...prev, profile];
       });
-      if (documentResult && profile.id === activeProfileId) {
+      if (applyImmediately) {
+        setActiveProfileId(profile.id);
+        saveActiveProfileId(profile.id);
+        setSelectedIssueId(null);
+      }
+      if (documentResult && (applyImmediately || profile.id === activeProfileId)) {
         void runReInspect(profile, plateRoleOverrides, activePageIndex);
       }
     },

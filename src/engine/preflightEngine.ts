@@ -268,7 +268,13 @@ export async function inspectDocument(
         const geometry = extractPageGeometry(page, i);
         pages.push(geometry);
 
-        const structure = analyzePageStructure(page, geometry, ruleConfig);
+        const structure = analyzePageStructure(
+          page,
+          geometry,
+          ruleConfig,
+          eskoInkMap,
+          manualOverrides,
+        );
         allIssues.push(...structure.issues);
 
         for (const rec of structure.plateRecords.values()) {

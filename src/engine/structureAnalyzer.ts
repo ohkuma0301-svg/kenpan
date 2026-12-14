@@ -8,10 +8,12 @@ import mupdf, {
   StrokeState,
   Text,
 } from 'mupdf';
+import { EskoInkEntry } from './eskoXmp';
 import { computeInspectionAreaPt, intersectsBox } from './inspectionArea';
 import {
   PROCESS_PLATES,
   RawPlateRecord,
+  classifyPlate,
   cmykToPreviewRgb,
   isProcessPlateName,
   matchesAnyPlateKeyword,
@@ -22,6 +24,7 @@ import { resolveRuleSeverity } from './profiles';
 import {
   BoxRectPt,
   PageGeometry,
+  PlateRoleOverrides,
   PreflightIssue,
   PreflightRuleConfig,
 } from './types';
@@ -209,6 +212,8 @@ export function analyzePageStructure(
   page: PDFPage,
   geometry: PageGeometry,
   ruleConfig: PreflightRuleConfig,
+  eskoInkMap: Map<string, EskoInkEntry> = new Map(),
+  manualOverrides: PlateRoleOverrides = {},
 ): PageStructureAnalysis {
   const issues: PreflightIssue[] = [];
   const plateRecords = new Map<string, RawPlateRecord>();
@@ -295,15 +300,28 @@ export function analyzePageStructure(
 
   const isDielineColorOrLayer = (cs: ColorSpace | null): boolean => {
     const activeLayers = layerStack.filter(Boolean);
+    if (cs) {
+      const spots = parseSpotNamesFromColorSpaceName(cs.getName());
+      if (spots.length > 0) {
+        // 3 段識別（手動上書き → Esko XMP → キーワードルール）で統一判定する
+        return spots.every((spotName) => {
+          const classified = classifyPlate(
+            { name: spotName, kind: 'spot', layerNames: activeLayers, usedOnPages: [pageNumber] },
+            eskoInkMap,
+            ruleConfig.keywordRules,
+            manualOverrides,
+          );
+          return classified.role === 'dieline';
+        });
+      }
+    }
     if (
       activeLayers.length > 0 &&
       matchesAnyPlateKeyword(activeLayers, ruleConfig.keywordRules.dieline)
     ) {
       return true;
     }
-    if (!cs) return false;
-    const spots = parseSpotNamesFromColorSpaceName(cs.getName());
-    return spots.length > 0 && matchesAnyPlateKeyword(spots, ruleConfig.keywordRules.dieline);
+    return false;
   };
 
   const inspectColorUsage = (

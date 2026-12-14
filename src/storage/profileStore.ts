@@ -23,13 +23,31 @@ function openDatabase(): Promise<IDBDatabase> {
   });
 }
 
+async function runWriteTransaction(
+  action: (store: IDBObjectStore) => void,
+  errorMessage: string,
+): Promise<void> {
+  const db = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(PROFILE_STORE, 'readwrite');
+    action(tx.objectStore(PROFILE_STORE));
+    tx.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+    tx.onerror = () => {
+      db.close();
+      reject(tx.error ?? new Error(errorMessage));
+    };
+  });
+}
+
 export async function loadCustomProfiles(): Promise<CheckProfile[]> {
   try {
     const db = await openDatabase();
     return await new Promise<CheckProfile[]>((resolve, reject) => {
       const tx = db.transaction(PROFILE_STORE, 'readonly');
-      const store = tx.objectStore(PROFILE_STORE);
-      const req = store.getAll();
+      const req = tx.objectStore(PROFILE_STORE).getAll();
       req.onsuccess = () => {
         const list = (req.result as CheckProfile[]) ?? [];
         resolve(list.map((p) => ({ ...p, isBuiltIn: false })));
@@ -46,37 +64,21 @@ export async function saveCustomProfile(profile: CheckProfile): Promise<void> {
   if (profile.isBuiltIn) {
     throw new Error('標準プリセットは直接上書きできません。複製してカスタムプロファイルを作成してください。');
   }
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(PROFILE_STORE, 'readwrite');
-    const store = tx.objectStore(PROFILE_STORE);
-    store.put({ ...profile, isBuiltIn: false, updatedAt: new Date().toISOString() });
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('プロファイルの保存に失敗しました。'));
-    };
-  });
+  await runWriteTransaction(
+    (store) => {
+      store.put({ ...profile, isBuiltIn: false, updatedAt: new Date().toISOString() });
+    },
+    'プロファイルの保存に失敗しました。',
+  );
 }
 
 export async function deleteCustomProfile(id: string): Promise<void> {
-  const db = await openDatabase();
-  await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(PROFILE_STORE, 'readwrite');
-    const store = tx.objectStore(PROFILE_STORE);
-    store.delete(id);
-    tx.oncomplete = () => {
-      db.close();
-      resolve();
-    };
-    tx.onerror = () => {
-      db.close();
-      reject(tx.error ?? new Error('プロファイルの削除に失敗しました。'));
-    };
-  });
+  await runWriteTransaction(
+    (store) => {
+      store.delete(id);
+    },
+    'プロファイルの削除に失敗しました。',
+  );
 }
 
 export function loadSavedActiveProfileId(): string | null {

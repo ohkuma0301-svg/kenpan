@@ -30,11 +30,9 @@ export function createOutsideTrimOnlyIssuesPdf(): Uint8Array {
 
     const outImgSize = mmToPt(15);
     const content = [
-      // 検査エリア外（左下 4..19mm）に RGB 矩形・4pt 文字・低解像度画像を配置
       '1 0 0 rg 12 12 30 15 re f',
       'BT /F1 4 Tf 0 0 0 1 k 12 35 Td (Slug Note 4pt) Tj ET',
       `q ${outImgSize.toFixed(2)} 0 0 ${outImgSize.toFixed(2)} 12 45 cm /Im1 Do Q`,
-      // 検査エリア内（中央 50..110mm）は正常 CMYK ベタのみ
       `0.4 0.2 0 0 k ${mmToPt(50).toFixed(2)} ${mmToPt(50).toFixed(2)} ${mmToPt(60).toFixed(2)} ${mmToPt(60).toFixed(2)} re f`,
     ].join('\n');
 
@@ -96,15 +94,10 @@ export function createOverprintIssuesPdf(options: { fixOverprint?: boolean } = {
     const thinLinePt = mmToPt(0.2);
 
     const content = [
-      // 絵柄ベース
       '0.5 0.1 0 0 k 40 40 240 240 re f',
-      // 白版（OP ON なら OK、OFF なら white-knockout-risk）
       `q ${gsRef} /CSW cs 1.0 scn 50 50 200 200 re f Q`,
-      // 抜き型（OP ON なら OK、OFF なら dieline-overprint-off）
       `q ${gsRef} /CSD CS 1.0 SCN 1 w 35 35 250 250 re S Q`,
-      // スミ 100% 10pt 文字（OP ON なら OK、OFF なら black-overprint-off）
       `q ${gsRef} BT /F1 10 Tf 0 0 0 1 k 60 150 Td (Black 100 Text) Tj ET Q`,
-      // リッチブラック極小文字 (8pt) & 細線 (0.2mm)
       ...(options.fixOverprint
         ? []
         : [
@@ -144,6 +137,61 @@ export function createCustomSpotLinePdf(): Uint8Array {
     ]);
     const res = doc.addObject({ ColorSpace: { CS1: csCustom } });
     const content = '/CS1 CS 1.0 SCN 1 w 30 30 220 220 re S';
+
+    const pageObj = doc.addPage([0, 0, size, size], 0, res, content);
+    pageObj.put('TrimBox', [mmToPt(5), mmToPt(5), mmToPt(95), mmToPt(95)]);
+    pageObj.put('BleedBox', [mmToPt(2), mmToPt(2), mmToPt(98), mmToPt(98)]);
+    doc.insertPage(-1, pageObj);
+
+    const buf = doc.saveToBuffer('');
+    try {
+      return new Uint8Array(buf.asUint8Array());
+    } finally {
+      buf.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+}
+
+/**
+ * チケット 05 向け拡張:
+ * - OCG レイヤー「抜き型レイヤー」内に非特色 CMYK 線を配置（dieline-not-spot）
+ * - DeviceCMYK スミ 100% 細線に OP=true かつ OPM=0（実質ノックアウト → black-overprint-off）
+ * - Form XObject 内に抜き型特色（OP OFF）を配置（Do 再帰走査の検証）
+ */
+export function createAdvancedOverprintEdgePdf(): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  try {
+    const size = mmToPt(100);
+    const ocgDie = doc.addObject({ Type: 'OCG', Name: '抜き型レイヤー' });
+    const gsOpTrueOpmZero = doc.addObject({ Type: 'ExtGState', OP: true, op: true, OPM: 0 });
+    const csDie = doc.addObject([
+      'Separation',
+      'Dieline',
+      'DeviceCMYK',
+      { FunctionType: 2, Domain: [0, 1], C0: [0, 0, 0, 0], C1: [0, 1, 0, 0], N: 1 },
+    ]);
+    const formRes = doc.addObject({ ColorSpace: { CSD: csDie } });
+    const formObj = doc.addStream('/CSD CS 1.0 SCN 1 w 20 20 120 120 re S', {
+      Type: 'XObject',
+      Subtype: 'Form',
+      BBox: [0, 0, size, size],
+      Resources: formRes,
+    });
+
+    const res = doc.addObject({
+      Properties: { MC0: ocgDie },
+      ExtGState: { GSOpm0: gsOpTrueOpmZero },
+      XObject: { Fm1: formObj },
+    });
+
+    const thinLinePt = mmToPt(0.25);
+    const content = [
+      '/OC /MC0 BDC 0 1 0 0 K 1 w 30 30 100 100 re S EMC',
+      `q /GSOpm0 gs 0 0 0 1 K ${thinLinePt.toFixed(3)} w 40 160 m 140 160 l S Q`,
+      'q /Fm1 Do Q',
+    ].join('\n');
 
     const pageObj = doc.addPage([0, 0, size, size], 0, res, content);
     pageObj.put('TrimBox', [mmToPt(5), mmToPt(5), mmToPt(95), mmToPt(95)]);
