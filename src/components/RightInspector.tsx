@@ -8,8 +8,10 @@ import {
   ClipboardCheck,
   Crosshair,
   Info,
+  QrCode,
 } from 'lucide-react';
 import {
+  DetectedBarcode,
   DocumentInspectionResult,
   IssueCategory,
   IssueSeverity,
@@ -22,8 +24,10 @@ interface RightInspectorProps {
   document: DocumentInspectionResult | null;
   activePageIndex: number;
   selectedIssueId: string | null;
+  selectedBarcodeId: string | null;
   textUnitMode: TextUnitMode;
   onSelectIssue: (issue: PreflightIssue) => void;
+  onSelectBarcode: (barcode: DetectedBarcode) => void;
 }
 
 const CATEGORY_LABELS: Record<IssueCategory, string> = {
@@ -36,6 +40,7 @@ const CATEGORY_LABELS: Record<IssueCategory, string> = {
   hairline: '細線・アウトライン',
   tac: '総インキ量 (TAC)',
   halftone: '網点（飛び/潰れ）',
+  barcode: 'バーコード',
 };
 
 const PT_TO_Q = 25.4 / 72 / 0.25; // 1 Q = 0.25 mm
@@ -54,8 +59,10 @@ export function RightInspector({
   document,
   activePageIndex,
   selectedIssueId,
+  selectedBarcodeId,
   textUnitMode,
   onSelectIssue,
+  onSelectBarcode,
 }: RightInspectorProps) {
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | IssueCategory>('all');
@@ -329,6 +336,76 @@ export function RightInspector({
                     </div>
                   </div>
                 ))}
+
+                {/* 検出バーコード一覧サマリー */}
+                {document.barcodes.length > 0 &&
+                  (categoryFilter === 'all' || categoryFilter === 'barcode') && (
+                    <div className="mt-3 space-y-1.5 border-t border-slate-800 pt-3">
+                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                        <QrCode className="h-3.5 w-3.5 text-sky-400" />
+                        <span>検出バーコード一覧 ({document.barcodes.length})</span>
+                      </div>
+                      {document.barcodes
+                        .filter((bc) => !currentPageOnly || bc.pageNumber === activePageNumber)
+                        .map((bc) => {
+                          const isSelected = bc.id === selectedBarcodeId;
+                          const isMulti = bc.usedArtworkPlates.length >= 2;
+                          return (
+                            <button
+                              key={bc.id}
+                              type="button"
+                              onClick={() => onSelectBarcode(bc)}
+                              className={`w-full cursor-pointer rounded-lg border p-2 text-left transition ${
+                                isSelected
+                                  ? 'border-sky-400 bg-sky-950/40 ring-1 ring-sky-400/50'
+                                  : 'border-slate-800 bg-slate-950/70 hover:border-slate-700 hover:bg-slate-900'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                                  {bc.format}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-400">
+                                  P.{bc.pageNumber} / {bc.widthMm.toFixed(1)}×{bc.heightMm.toFixed(1)}mm
+                                  {bc.magnification !== undefined
+                                    ? ` (${bc.magnification.toFixed(2)}倍)`
+                                    : ''}
+                                </span>
+                              </div>
+                              <p className="mt-1 truncate font-mono text-[11px] font-medium text-slate-100">
+                                {bc.text}
+                              </p>
+                              <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 ${
+                                    isMulti
+                                      ? 'bg-rose-500/20 text-rose-300'
+                                      : 'bg-emerald-500/15 text-emerald-300'
+                                  }`}
+                                >
+                                  {bc.usedArtworkPlates.length > 0
+                                    ? bc.usedArtworkPlates
+                                        .map((p) => `${p.plateName} ${p.percent}%`)
+                                        .join(' + ')
+                                    : '絵柄版なし'}
+                                </span>
+                                {bc.checkDigitValid !== null && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 ${
+                                      bc.checkDigitValid
+                                        ? 'bg-emerald-500/15 text-emerald-300'
+                                        : 'bg-rose-500/20 text-rose-300'
+                                    }`}
+                                  >
+                                    {bc.checkDigitValid ? 'CD OK' : 'CD 不正'}
+                                  </span>
+                                )}
+                              </div>
+                            </button>
+                          );
+                        })}
+                    </div>
+                  )}
               </>
             )}
           </div>

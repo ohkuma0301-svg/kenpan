@@ -3,15 +3,18 @@ import { isArtworkPlateRole } from '../engine/plateClassifier';
 import {
   DisplayOverlayMode,
   DocumentInspectionResult,
+  PageThumbnail,
   PlateRole,
   RenderResolutionDpi,
   RenderedPageImage,
   WhiteDisplayMode,
 } from '../engine/types';
+import { PageThumbnailList } from './PageThumbnailList';
 import { SeparationPanel } from './SeparationPanel';
 
 interface LeftSidebarProps {
   document: DocumentInspectionResult | null;
+  thumbnails: PageThumbnail[];
   activePageIndex: number;
   renderedPage: RenderedPageImage | null;
   isLoading: boolean;
@@ -41,6 +44,7 @@ function formatSourceLabel(format: DocumentInspectionResult['sourceFormat']): st
 
 export function LeftSidebar({
   document,
+  thumbnails,
   activePageIndex,
   renderedPage,
   isLoading,
@@ -133,6 +137,16 @@ export function LeftSidebar({
             </div>
           )}
         </section>
+
+        {document && (
+          <PageThumbnailList
+            document={document}
+            thumbnails={thumbnails}
+            activePageIndex={activePageIndex}
+            isLoading={isLoading}
+            onChangePage={onChangePage}
+          />
+        )}
 
         {activePage && (
           <section className="space-y-2.5">

@@ -1,4 +1,5 @@
 import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
+import { analyzePageBarcodes } from './barcodeAnalyzer';
 import { EskoInkEntry, extractEskoInksFromDocument } from './eskoXmp';
 import { analyzePageHairlinesAndThinPaths } from './hairlineAnalyzer';
 import { analyzePageOverprintAndSpecialPlates } from './overprintAnalyzer';
@@ -9,18 +10,23 @@ import {
   sortPlates,
 } from './plateEvaluation';
 import { mergeRuleConfig } from './profiles';
-import { renderPageSeparationsFromDoc } from './separationRenderer';
+import {
+  renderArtworkScanSurfaceFromPage,
+  renderPageSeparationsFromDoc,
+} from './separationRenderer';
 import { analyzePageStructure } from './structureAnalyzer';
 import { analyzePageTacAndHalftone } from './tacHalftoneAnalyzer';
 import {
   BoxRectPt,
   DEFAULT_MAX_TOTAL_PIXELS,
   DEFAULT_RENDER_DPI,
+  DetectedBarcode,
   DocumentInspectionResult,
   InspectionInput,
   InspectionProgress,
   PageGeometry,
   PageSeparationData,
+  PageThumbnail,
   PreflightError,
   PreflightIssue,
   RenderPageOptions,
@@ -41,6 +47,11 @@ export {
   buildHalftoneOverlayRgba,
   buildTacHeatmapRgba,
 } from './tacHalftoneAnalyzer';
+export {
+  analyzePageBarcodes,
+  verifyBarcodeCheckDigit,
+  verifyMod10Weight3CheckDigit,
+} from './barcodeAnalyzer';
 
 const MM_PER_PT = 25.4 / 72;
 const AI_NO_PDF_COMPAT_MARKERS = [
@@ -270,6 +281,7 @@ export async function inspectDocument(
     const pageCount = pdfDoc.countPages();
     const pages: PageGeometry[] = [];
     const allIssues: PreflightIssue[] = [];
+    const allBarcodes: DetectedBarcode[] = [];
     const mergedRawPlates = new Map<string, RawPlateRecord>();
 
     for (let i = 0; i < pageCount; i += 1) {
@@ -353,6 +365,26 @@ export async function inspectDocument(
           ruleConfig,
         );
         allIssues.push(...tacHalftoneIssues);
+
+        onProgress?.({
+          stage: 'analyzing-pages',
+          message: `ページ ${i + 1} / ${pageCount} のバーコードを検査しています...`,
+          percent: 82 + Math.round(((i + 1) / pageCount) * 10),
+        });
+        const highResScan =
+          sepData.effectiveDpi < 240
+            ? renderArtworkScanSurfaceFromPage(page, classifiedPlates, 300)
+            : undefined;
+        const barcodeAnalysis = await analyzePageBarcodes(
+          sepData,
+          pages[i],
+          classifiedPlates,
+          ruleConfig,
+          highResScan,
+        );
+        allBarcodes.push(...barcodeAnalysis.barcodes);
+        allIssues.push(...barcodeAnalysis.issues);
+
         if (opts.captureSeparationPageIndex === i) {
           opts.onCaptureSeparation?.(sepData);
         }
@@ -378,6 +410,7 @@ export async function inspectDocument(
       pageCount,
       pages,
       plates: classifiedPlates,
+      barcodes: allBarcodes,
       issues,
       summary,
       appliedRuleConfig: ruleConfig,
@@ -446,6 +479,70 @@ export async function renderDocumentPage(
     } finally {
       page.destroy();
     }
+  } finally {
+    pdfDoc.destroy();
+  }
+}
+
+/**
+ * 全ページの軽量サムネイル（長辺 maxEdgePx 以下、既定 120px）を生成する。
+ * 各ページ終了時に必ず page / pixmap を destroy して WASM メモリを解放する。
+ */
+export async function renderDocumentThumbnails(
+  bytes: Uint8Array,
+  maxEdgePx = 120,
+): Promise<PageThumbnail[]> {
+  const pdfDoc = openValidatedPdfDocument(bytes);
+  try {
+    const pageCount = pdfDoc.countPages();
+    const thumbnails: PageThumbnail[] = [];
+
+    for (let i = 0; i < pageCount; i += 1) {
+      const page = pdfDoc.loadPage(i);
+      try {
+        const mediaRect = page.getBounds('MediaBox');
+        const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
+        const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
+        const scale = Math.min(maxEdgePx / Math.max(widthPt, heightPt), 2);
+        const matrix = mupdf.Matrix.scale(scale, scale);
+        const pixmap = page.toPixmap(
+          matrix,
+          mupdf.ColorSpace.DeviceRGB,
+          false,
+          true,
+          undefined,
+          'MediaBox',
+        );
+        try {
+          const width = pixmap.getWidth();
+          const height = pixmap.getHeight();
+          const rgbPixels = pixmap.getPixels();
+          const pixelCount = width * height;
+          const rgba = new Uint8ClampedArray(pixelCount * 4);
+          for (let p = 0; p < pixelCount; p += 1) {
+            const src = p * 3;
+            const dst = p * 4;
+            rgba[dst] = rgbPixels[src];
+            rgba[dst + 1] = rgbPixels[src + 1];
+            rgba[dst + 2] = rgbPixels[src + 2];
+            rgba[dst + 3] = 255;
+          }
+          thumbnails.push({
+            pageIndex: i,
+            pageNumber: i + 1,
+            width,
+            height,
+            rgba,
+          });
+        } finally {
+          pixmap.destroy();
+        }
+      } finally {
+        page.destroy();
+      }
+    }
+
+    return thumbnails;
   } finally {
     pdfDoc.destroy();
   }

@@ -2,6 +2,7 @@ import {
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
+  PageThumbnail,
   PlateInfo,
   PlateRoleOverrides,
   PreflightError,
@@ -22,6 +23,7 @@ export interface InspectAndRenderOutput {
   result: DocumentInspectionResult;
   rendered: RenderedPageImage;
   separations: PageSeparationData;
+  thumbnails?: PageThumbnail[];
 }
 
 export interface RenderPageOutput {
@@ -63,6 +65,7 @@ export class PreflightWorkerClient {
           result: msg.result,
           rendered: msg.rendered,
           separations: msg.separations,
+          thumbnails: msg.thumbnails,
         });
         return;
       }
@@ -149,6 +152,30 @@ export class PreflightWorkerClient {
         targetDpi,
       },
       [],
+      onProgress,
+    );
+  }
+
+  async loadAndRender(
+    file: File,
+    pageIndex: number,
+    plates: PlateInfo[],
+    onProgress?: (progress: InspectionProgress) => void,
+    targetDpi?: RenderResolutionDpi,
+  ): Promise<RenderPageOutput> {
+    validateFileSize(file.size);
+    const buffer = await file.arrayBuffer();
+    return this.sendRequest<RenderPageOutput>(
+      {
+        type: 'load-and-render',
+        fileName: file.name,
+        buffer,
+        declaredSizeBytes: file.size,
+        pageIndex,
+        plates,
+        targetDpi,
+      },
+      [buffer],
       onProgress,
     );
   }

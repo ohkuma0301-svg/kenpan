@@ -268,6 +268,8 @@ export function validateRuleConfig(raw: unknown): PreflightRuleConfig {
     ['richBlackTextMaxPt', 'リッチブラック対象文字サイズ', 1, 72],
     ['richBlackLineMaxMm', 'リッチブラック対象線幅', 0.01, 20],
     ['blackOverprintMaxPt', 'スミ OP 対象文字サイズ', 1, 144],
+    ['minJanMagnification', 'JAN/EAN 最小倍率', 0.5, 2.0],
+    ['minQrSizeMm', 'QR コード最小サイズ', 3, 100],
   ];
 
   for (const [key, label, min, max] of numericSpecs) {

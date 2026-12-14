@@ -82,6 +82,10 @@ export interface RuleSeverityMap {
   highlightDotTooLow: RuleSeveritySetting;
   gradientHardEdge: RuleSeveritySetting;
   shadowDotTooHigh: RuleSeveritySetting;
+  barcodeCheckDigit: RuleSeveritySetting;
+  barcodeMultiPlate: RuleSeveritySetting;
+  barcodeSize: RuleSeveritySetting;
+  barcodeQuietZone: RuleSeveritySetting;
 }
 
 export const DEFAULT_RULE_SEVERITIES: RuleSeverityMap = {
@@ -104,6 +108,10 @@ export const DEFAULT_RULE_SEVERITIES: RuleSeverityMap = {
   highlightDotTooLow: 'warning',
   gradientHardEdge: 'warning',
   shadowDotTooHigh: 'warning',
+  barcodeCheckDigit: 'error',
+  barcodeMultiPlate: 'error',
+  barcodeSize: 'warning',
+  barcodeQuietZone: 'warning',
 };
 
 export interface PreflightRuleConfig {
@@ -120,6 +128,8 @@ export interface PreflightRuleConfig {
   richBlackTextMaxPt: number;
   richBlackLineMaxMm: number;
   blackOverprintMaxPt: number;
+  minJanMagnification: number;
+  minQrSizeMm: number;
   severities: RuleSeverityMap;
   keywordRules: PlateKeywordRules;
 }
@@ -173,6 +183,8 @@ export const DEFAULT_RULE_CONFIG: PreflightRuleConfig = {
   richBlackTextMaxPt: 10.0,
   richBlackLineMaxMm: 0.3,
   blackOverprintMaxPt: 14.0,
+  minJanMagnification: 0.8,
+  minQrSizeMm: 10.0,
   severities: DEFAULT_RULE_SEVERITIES,
   keywordRules: DEFAULT_PLATE_KEYWORD_RULES,
 };
@@ -188,7 +200,8 @@ export type IssueCategory =
   | 'overprint'
   | 'hairline'
   | 'tac'
-  | 'halftone';
+  | 'halftone'
+  | 'barcode';
 
 export type PreflightRuleId =
   | 'bleed-missing'
@@ -212,7 +225,37 @@ export type PreflightRuleId =
   | 'tac-exceeded'
   | 'highlight-dot-too-low'
   | 'gradient-hard-edge'
-  | 'shadow-dot-too-high';
+  | 'shadow-dot-too-high'
+  | 'barcode-check-digit-invalid'
+  | 'barcode-multi-plate'
+  | 'barcode-size-too-small'
+  | 'barcode-quiet-zone-insufficient';
+
+export type BarcodeFormatType = 'EAN-13' | 'EAN-8' | 'ITF' | 'Code128' | 'QRCode';
+
+export interface BarcodePlateUsage {
+  plateId: string;
+  plateName: string;
+  percent: number;
+}
+
+export interface DetectedBarcode {
+  id: string;
+  pageNumber: number;
+  format: BarcodeFormatType;
+  text: string;
+  bboxPt: BoxRectPt;
+  widthMm: number;
+  heightMm: number;
+  /** JAN/EAN の標準寸法に対する概算倍率 */
+  magnification?: number;
+  /** チェックディジット検証結果（対象外フォーマットは null） */
+  checkDigitValid: boolean | null;
+  usedArtworkPlates: BarcodePlateUsage[];
+  quietZoneLeftMm?: number;
+  quietZoneRightMm?: number;
+  quietZoneRequiredMm?: number;
+}
 
 export interface PreflightIssue {
   id: string;
@@ -299,9 +342,32 @@ export interface DocumentInspectionResult {
   pageCount: number;
   pages: PageGeometry[];
   plates: PlateInfo[];
+  barcodes: DetectedBarcode[];
   issues: PreflightIssue[];
   summary: InspectionSummary;
   appliedRuleConfig: PreflightRuleConfig;
+}
+
+export interface PageThumbnail {
+  pageIndex: number;
+  pageNumber: number;
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+}
+
+export interface InspectionHistoryEntry {
+  id: string;
+  fileName: string;
+  fileSizeBytes: number;
+  inspectedAt: string;
+  profileId: string;
+  profileName: string;
+  pageCount: number;
+  errorCount: number;
+  warningCount: number;
+  okCount: number;
+  status: 'ng' | 'warning' | 'ok';
 }
 
 export interface RenderPageOptions {

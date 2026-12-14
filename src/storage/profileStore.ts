@@ -1,36 +1,16 @@
 import { CheckProfile } from '../engine/types';
+import { PROFILE_STORE_NAME, openKenpanDatabase } from './db';
 
-const DB_NAME = 'kenpan-preflight-db';
-const DB_VERSION = 1;
-const PROFILE_STORE = 'customProfiles';
 const ACTIVE_PROFILE_KEY = 'kenpan.activeProfileId';
-
-function openDatabase(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    if (typeof indexedDB === 'undefined') {
-      reject(new Error('IndexedDB が利用できない環境です。'));
-      return;
-    }
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(PROFILE_STORE)) {
-        db.createObjectStore(PROFILE_STORE, { keyPath: 'id' });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error('IndexedDB を開けませんでした。'));
-  });
-}
 
 async function runWriteTransaction(
   action: (store: IDBObjectStore) => void,
   errorMessage: string,
 ): Promise<void> {
-  const db = await openDatabase();
+  const db = await openKenpanDatabase();
   await new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(PROFILE_STORE, 'readwrite');
-    action(tx.objectStore(PROFILE_STORE));
+    const tx = db.transaction(PROFILE_STORE_NAME, 'readwrite');
+    action(tx.objectStore(PROFILE_STORE_NAME));
     tx.oncomplete = () => {
       db.close();
       resolve();
@@ -44,10 +24,10 @@ async function runWriteTransaction(
 
 export async function loadCustomProfiles(): Promise<CheckProfile[]> {
   try {
-    const db = await openDatabase();
+    const db = await openKenpanDatabase();
     return await new Promise<CheckProfile[]>((resolve, reject) => {
-      const tx = db.transaction(PROFILE_STORE, 'readonly');
-      const req = tx.objectStore(PROFILE_STORE).getAll();
+      const tx = db.transaction(PROFILE_STORE_NAME, 'readonly');
+      const req = tx.objectStore(PROFILE_STORE_NAME).getAll();
       req.onsuccess = () => {
         const list = (req.result as CheckProfile[]) ?? [];
         resolve(list.map((p) => ({ ...p, isBuiltIn: false })));

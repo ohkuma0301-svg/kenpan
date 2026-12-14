@@ -17,6 +17,7 @@ import {
   buildTacHeatmapRgba,
 } from '../engine/tacHalftoneAnalyzer';
 import {
+  DetectedBarcode,
   DisplayOverlayMode,
   EyedropperSample,
   InspectionProgress,
@@ -42,11 +43,12 @@ interface PreviewCanvasProps {
   halftonePlateFilter: string | null;
   pageIssues: PreflightIssue[];
   selectedIssue: PreflightIssue | null;
+  selectedBarcode: DetectedBarcode | null;
   focusRequestSeq: number;
   isLoading: boolean;
   progress: InspectionProgress | null;
   error: PreflightError | null;
-  onDropFile: (file: File) => void;
+  onDropFiles: (files: File[]) => void;
 }
 
 const MIN_SCALE = 0.05;
@@ -89,11 +91,12 @@ export function PreviewCanvas({
   halftonePlateFilter,
   pageIssues,
   selectedIssue,
+  selectedBarcode,
   focusRequestSeq,
   isLoading,
   progress,
   error,
-  onDropFile,
+  onDropFiles,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -275,15 +278,22 @@ export function PreviewCanvas({
   const ptToPxX = activePixels ? activePixels.width / mediaWidthPt : 1;
   const ptToPxY = activePixels ? activePixels.height / mediaHeightPt : 1;
 
-  // 右ペインの指摘クリック時に該当座標へ自動ズーム＆中央配置
+  // 右ペインの指摘またはバーコードクリック時に該当座標へ自動ズーム＆中央配置
   useEffect(() => {
-    if (focusRequestSeq === 0 || !selectedIssue?.bboxPt || !activePixels) return;
-    if (pageGeometry && selectedIssue.pageNumber !== pageGeometry.pageNumber) return;
+    const focusTarget =
+      selectedIssue?.bboxPt && (!pageGeometry || selectedIssue.pageNumber === pageGeometry.pageNumber)
+        ? selectedIssue.bboxPt
+        : selectedBarcode?.bboxPt &&
+            (!pageGeometry || selectedBarcode.pageNumber === pageGeometry.pageNumber)
+          ? selectedBarcode.bboxPt
+          : null;
+
+    if (focusRequestSeq === 0 || !focusTarget || !activePixels) return;
 
     const container = containerRef.current;
     if (!container) return;
 
-    const box = selectedIssue.bboxPt;
+    const box = focusTarget;
     const boxW = Math.max(16, (box.x1 - box.x0) * ptToPxX);
     const boxH = Math.max(16, (box.y1 - box.y0) * ptToPxY);
     const centerX = ((box.x0 + box.x1) / 2) * ptToPxX;
@@ -302,7 +312,7 @@ export function PreviewCanvas({
       x: container.clientWidth / 2 - centerX * targetScale,
       y: container.clientHeight / 2 - centerY * targetScale,
     });
-  }, [focusRequestSeq, selectedIssue, activePixels, pageGeometry, ptToPxX, ptToPxY]);
+  }, [focusRequestSeq, selectedIssue, selectedBarcode, activePixels, pageGeometry, ptToPxX, ptToPxY]);
 
   const zoomAtPoint = useCallback(
     (factor: number, clientX?: number, clientY?: number) => {
@@ -401,7 +411,6 @@ export function PreviewCanvas({
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
-    if (isLoading) return;
     dragCounterRef.current += 1;
     setIsDragOver(true);
   };
@@ -425,10 +434,9 @@ export function PreviewCanvas({
     e.stopPropagation();
     dragCounterRef.current = 0;
     setIsDragOver(false);
-    if (isLoading) return;
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      onDropFile(file);
+    const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      onDropFiles(files);
     }
   };
 
@@ -671,6 +679,25 @@ export function PreviewCanvas({
                   />
                 );
               })}
+              {/* 選択中バーコードのハイライト枠 */}
+              {selectedBarcode &&
+                selectedBarcode.pageNumber === pageGeometry.pageNumber && (
+                  <rect
+                    x={selectedBarcode.bboxPt.x0 * ptToPxX}
+                    y={selectedBarcode.bboxPt.y0 * ptToPxY}
+                    width={Math.max(
+                      8 / viewport.scale,
+                      (selectedBarcode.bboxPt.x1 - selectedBarcode.bboxPt.x0) * ptToPxX,
+                    )}
+                    height={Math.max(
+                      8 / viewport.scale,
+                      (selectedBarcode.bboxPt.y1 - selectedBarcode.bboxPt.y0) * ptToPxY,
+                    )}
+                    fill="rgba(56, 189, 248, 0.22)"
+                    stroke="#38bdf8"
+                    strokeWidth={3 / viewport.scale}
+                  />
+                )}
             </svg>
           </div>
         )}

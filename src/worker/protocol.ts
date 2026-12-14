@@ -2,6 +2,7 @@ import {
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
+  PageThumbnail,
   PlateInfo,
   PlateRoleOverrides,
   PreflightErrorCode,
@@ -31,6 +32,16 @@ export type WorkerRequest =
     }
   | {
       id: number;
+      type: 'load-and-render';
+      fileName: string;
+      buffer: ArrayBuffer;
+      declaredSizeBytes: number;
+      pageIndex: number;
+      plates: PlateInfo[];
+      targetDpi?: RenderResolutionDpi;
+    }
+  | {
+      id: number;
       type: 'render-page';
       pageIndex: number;
       plates: PlateInfo[];
@@ -53,6 +64,7 @@ export type WorkerResponse =
       result: DocumentInspectionResult;
       rendered: RenderedPageImage;
       separations: PageSeparationData;
+      thumbnails?: PageThumbnail[];
     }
   | {
       id: number;

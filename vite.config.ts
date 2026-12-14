@@ -5,7 +5,7 @@ import tailwindcss from '@tailwindcss/vite';
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   optimizeDeps: {
-    exclude: ['mupdf'],
+    exclude: ['mupdf', 'zxing-wasm'],
   },
   worker: {
     format: 'es',

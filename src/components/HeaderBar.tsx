@@ -1,5 +1,5 @@
 import { useRef } from 'react';
-import { FileUp, Layers, ShieldCheck, Sliders, Trash2, Type } from 'lucide-react';
+import { FileUp, History, Layers, ShieldCheck, Sliders, Trash2, Type } from 'lucide-react';
 import { CheckProfile, DocumentInspectionResult } from '../engine/types';
 import { TextUnitMode } from './RightInspector';
 
@@ -7,13 +7,16 @@ interface HeaderBarProps {
   document: DocumentInspectionResult | null;
   profiles: CheckProfile[];
   activeProfileId: string;
+  historyCount: number;
+  hasSessionData: boolean;
   isLoading: boolean;
   textUnitMode: TextUnitMode;
   onSelectProfile: (profileId: string) => void;
   onOpenProfileManager: () => void;
+  onOpenHistory: () => void;
   onToggleTextUnitMode: () => void;
-  onSelectFile: (file: File) => void;
-  onClearDocument: () => void;
+  onSelectFiles: (files: File[]) => void;
+  onClearAllData: () => void;
 }
 
 function formatFileSize(bytes: number): string {
@@ -30,20 +33,23 @@ export function HeaderBar({
   document,
   profiles,
   activeProfileId,
+  historyCount,
+  hasSessionData,
   isLoading,
   textUnitMode,
   onSelectProfile,
   onOpenProfileManager,
+  onOpenHistory,
   onToggleTextUnitMode,
-  onSelectFile,
-  onClearDocument,
+  onSelectFiles,
+  onClearAllData,
 }: HeaderBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      onSelectFile(file);
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    if (files.length > 0) {
+      onSelectFiles(files);
     }
     e.target.value = '';
   };
@@ -137,35 +143,51 @@ export function HeaderBar({
           <span>{textUnitMode === 'pt-q' ? 'pt + Q' : 'pt'}</span>
         </button>
 
+        <button
+          type="button"
+          onClick={onOpenHistory}
+          className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-slate-700 bg-slate-800 px-2 py-1.5 text-[11px] font-medium text-slate-200 transition hover:bg-slate-700"
+          title="これまでの軽量検版サマリー履歴（IndexedDB）を確認します"
+        >
+          <History className="h-3.5 w-3.5 text-sky-400" />
+          <span className="hidden sm:inline">履歴</span>
+          {historyCount > 0 && (
+            <span className="rounded bg-slate-700 px-1 font-mono text-[10px] text-slate-200">
+              {historyCount}
+            </span>
+          )}
+        </button>
+
         <input
           ref={inputRef}
           type="file"
+          multiple
           accept=".pdf,.ai,.grs"
           onChange={handleFileChange}
           className="hidden"
-          aria-label="検版するファイルを選択"
+          aria-label="検版するファイルを選択（複数可）"
         />
 
         <button
           type="button"
-          disabled={isLoading}
           onClick={() => inputRef.current?.click()}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-sky-500"
+          title="PDF / PDF 互換 .ai ファイルを選択（複数同時選択で連続キュー投入）"
         >
           <FileUp className="h-3.5 w-3.5" />
           <span>ファイルを開く</span>
         </button>
 
-        {document && (
+        {hasSessionData && (
           <button
             type="button"
             disabled={isLoading}
-            onClick={onClearDocument}
+            onClick={onClearAllData}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-300 transition hover:border-rose-500/50 hover:bg-rose-950/50 hover:text-rose-200 disabled:cursor-not-allowed disabled:opacity-50"
-            title="読み込んだデータとプレビュー画像をメモリから即時破棄します"
+            title="読み込んだ元ファイル・キュー・プレビュー画像をメモリから即時削除します"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span className="hidden lg:inline">破棄</span>
+            <span className="hidden lg:inline">データ即時削除</span>
           </button>
         )}
       </div>

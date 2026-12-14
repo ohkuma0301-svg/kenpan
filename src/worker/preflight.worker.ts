@@ -3,11 +3,13 @@
 import {
   DEFAULT_RENDER_DPI,
   PageSeparationData,
+  PageThumbnail,
   PlateInfo,
   PreflightError,
   RenderedPageImage,
   inspectDocument,
   renderDocumentPage,
+  renderDocumentThumbnails,
   renderPageSeparations,
 } from '../engine/preflightEngine';
 import type { PlateRoleOverrides, PreflightRuleConfig } from '../engine/types';
@@ -87,6 +89,17 @@ function serializeError(id: number, err: unknown): WorkerResponse {
   };
 }
 
+function collectThumbnailTransfers(thumbnails?: PageThumbnail[]): Transferable[] {
+  if (!thumbnails) return [];
+  const buffers: Transferable[] = [];
+  for (const thumb of thumbnails) {
+    if (thumb.rgba.buffer instanceof ArrayBuffer) {
+      buffers.push(thumb.rgba.buffer);
+    }
+  }
+  return buffers;
+}
+
 async function runInspectionWithCapturedSeparation(
   id: number,
   input: {
@@ -98,6 +111,7 @@ async function runInspectionWithCapturedSeparation(
   },
   pageIndex: number,
   dpi: number,
+  includeThumbnails: boolean,
 ) {
   let capturedSep: PageSeparationData | null = null;
   const result = await inspectDocument(input, {
@@ -119,7 +133,11 @@ async function runInspectionWithCapturedSeparation(
     dpi,
     safePageIndex === pageIndex ? capturedSep : null,
   );
-  postResponse({ id, type: 'inspected', result, rendered, separations }, transfers);
+  const thumbnails = includeThumbnails ? await renderDocumentThumbnails(input.bytes) : undefined;
+  postResponse(
+    { id, type: 'inspected', result, rendered, separations, thumbnails },
+    [...transfers, ...collectThumbnailTransfers(thumbnails)],
+  );
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -147,6 +165,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         },
         req.pageIndex,
         dpi,
+        true,
       );
       return;
     }
@@ -166,7 +185,34 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         },
         req.pageIndex,
         dpi,
+        false,
       );
+      return;
+    }
+
+    if (req.type === 'load-and-render') {
+      const bytes = new Uint8Array(req.buffer);
+      const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
+      cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
+
+      postResponse({
+        id: req.id,
+        type: 'progress',
+        progress: {
+          stage: 'rendering',
+          message: `${req.fileName}（ページ ${req.pageIndex + 1}）を読み込んでいます...`,
+          percent: 60,
+        },
+      });
+
+      const { rendered, separations, transfers } = await renderPageBundle(
+        bytes,
+        req.pageIndex,
+        req.plates,
+        dpi,
+      );
+
+      postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);
       return;
     }
 

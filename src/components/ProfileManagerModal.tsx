@@ -56,6 +56,10 @@ const SEVERITY_ITEMS: Array<{ key: keyof RuleSeverityMap; label: string }> = [
   { key: 'highlightDotTooLow', label: 'ハイライト網点飛びリスク' },
   { key: 'gradientHardEdge', label: 'グラデーション 0% 落ち（ハードエッジ）' },
   { key: 'shadowDotTooHigh', label: 'シャドウ網点潰れリスク' },
+  { key: 'barcodeCheckDigit', label: 'バーコード チェックディジット不正' },
+  { key: 'barcodeMultiPlate', label: 'バーコード 複数版掛け合わせ' },
+  { key: 'barcodeSize', label: 'バーコード 倍率・最小サイズ未満' },
+  { key: 'barcodeQuietZone', label: 'バーコード クワイエットゾーン不足' },
 ];
 
 function parseKeywordList(input: string): string[] {
@@ -412,6 +416,8 @@ export function ProfileManagerModal({
                       ['richBlackTextMaxPt', 'リッチブラック文字上限 (pt)', 0.5],
                       ['richBlackLineMaxMm', 'リッチブラック線幅上限 (mm)', 0.05],
                       ['blackOverprintMaxPt', 'スミ OP 対象文字上限 (pt)', 0.5],
+                      ['minJanMagnification', 'JAN/EAN 最小倍率 (倍)', 0.05],
+                      ['minQrSizeMm', 'QR コード最小サイズ (mm)', 1],
                     ] as const
                   ).map(([key, label, step]) => (
                     <label key={key} className="space-y-1">

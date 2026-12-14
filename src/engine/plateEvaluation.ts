@@ -119,6 +119,11 @@ const CHECK_CATEGORY_OK_META: Array<{
     title: '網点（ハイライト・0% 落ち・シャドウ）OK',
     detail: 'ハイライト飛び・0% 落ちハードエッジ・シャドウ潰れは検出されませんでした。',
   },
+  {
+    category: 'barcode',
+    title: 'バーコード印刷適性 OK',
+    detail: '検出されたバーコードにチェックディジット・単色版・倍率・余白の問題はありませんでした。',
+  },
 ];
 
 export function buildInspectionSummary(

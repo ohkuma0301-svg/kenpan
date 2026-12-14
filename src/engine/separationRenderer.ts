@@ -171,7 +171,8 @@ function renderProcessChannels(
   }
 
   const cmykPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceCMYK, [0, 0, width, height], false);
-  cmykPm.clear(0);
+  // MuPDF の Pixmap.clear(v) は輝度ベース（255=白紙, 0=全面黒）。CMYK 白紙 (0,0,0,0) は clear(255) で初期化する
+  cmykPm.clear(255);
   const drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, cmykPm);
 
   const mapProcessColor = (
@@ -455,6 +456,95 @@ export async function renderPageSeparations(
     return renderPageSeparationsFromDoc(pdfDoc, pageIndex, plates, options);
   } finally {
     pdfDoc.destroy();
+  }
+}
+
+/**
+ * バーコード高精度検出用の軽量 1 パス絵柄グレースケール画像を生成する（白版・抜き型・ニス除外、既定 300 DPI）。
+ * 150 DPI では潰れやすい縮小 JAN（0.65 倍等）や極小 QR を誤読ゼロでデコードするために使用する。
+ */
+export function renderArtworkScanSurfaceFromPage(
+  page: PDFPage,
+  plates: PlateInfo[],
+  targetDpi = 300,
+  maxTotalPixels = DEFAULT_MAX_TOTAL_PIXELS,
+): { width: number; height: number; effectiveDpi: number; rgba: Uint8ClampedArray } {
+  const { effectiveDpi, scale, width, height } = computePageRenderScale(
+    page,
+    targetDpi,
+    maxTotalPixels,
+  );
+  const scaleMatrix = buildMediaOriginScaleMatrix(page, scale);
+  const roleByName = new Map<string, PlateRole>();
+  for (const p of plates) {
+    roleByName.set(p.name, p.role);
+  }
+
+  const grayPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, width, height], false);
+  grayPm.clear(255);
+  const drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, grayPm);
+
+  const shouldSkipSpecialSpot = (cs: ColorSpace | null): boolean => {
+    if (!cs) return false;
+    const spotNames = parseSpotNamesFromColorSpaceName(cs.getName());
+    return spotNames.length > 0 && isSpecialNonKnockoutSpot(spotNames, roleByName);
+  };
+
+  const filterDev = new mupdf.Device({
+    ...createPassThroughCallbacks(drawDev),
+    fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
+      if (!shouldSkipSpecialSpot(colorspace)) {
+        drawDev.fillPath(path, evenOdd, ctm, colorspace, color as Color, alpha);
+      }
+    },
+    strokePath(path, stroke, ctm, colorspace, color, alpha) {
+      if (!shouldSkipSpecialSpot(colorspace)) {
+        drawDev.strokePath(path, stroke, ctm, colorspace, color as Color, alpha);
+      }
+    },
+    fillText(text, ctm, colorspace, color, alpha) {
+      if (!shouldSkipSpecialSpot(colorspace)) {
+        drawDev.fillText(text, ctm, colorspace, color as Color, alpha);
+      }
+    },
+    strokeText(text, stroke, ctm, colorspace, color, alpha) {
+      if (!shouldSkipSpecialSpot(colorspace)) {
+        drawDev.strokeText(text, stroke, ctm, colorspace, color as Color, alpha);
+      }
+    },
+    fillShade(shade, ctm, alpha) {
+      drawDev.fillShade(shade, ctm, alpha);
+    },
+    fillImage(image, ctm, alpha) {
+      drawDev.fillImage(image, ctm, alpha);
+    },
+    fillImageMask(image, ctm, colorspace, color, alpha) {
+      if (!shouldSkipSpecialSpot(colorspace)) {
+        drawDev.fillImageMask(image, ctm, colorspace, color as Color, alpha);
+      }
+    },
+  });
+
+  try {
+    page.run(filterDev, scaleMatrix);
+    drawDev.close();
+    const grayPixels = grayPm.getPixels();
+    const pixelCount = width * height;
+    const rgba = new Uint8ClampedArray(pixelCount * 4);
+    for (let i = 0; i < pixelCount; i += 1) {
+      const v = grayPixels[i];
+      const dst = i * 4;
+      rgba[dst] = v;
+      rgba[dst + 1] = v;
+      rgba[dst + 2] = v;
+      rgba[dst + 3] = 255;
+    }
+    return { width, height, effectiveDpi, rgba };
+  } finally {
+    filterDev.close();
+    filterDev.destroy();
+    drawDev.destroy();
+    grayPm.destroy();
   }
 }
 
