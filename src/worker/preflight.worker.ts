@@ -291,7 +291,12 @@ async function handleRequest(req: WorkerRequest): Promise<void> {
         profile: req.profile,
         generatedAt: req.generatedAt,
       });
-      const pdfBuffer = new Uint8Array(reportBytes).buffer;
+      const pdfBuffer =
+        reportBytes.buffer instanceof ArrayBuffer &&
+        reportBytes.byteOffset === 0 &&
+        reportBytes.byteLength === reportBytes.buffer.byteLength
+          ? reportBytes.buffer
+          : new Uint8Array(reportBytes).buffer;
       postResponse({ id: req.id, type: 'pdf-report', pdfBuffer }, [pdfBuffer]);
     }
   } catch (err) {

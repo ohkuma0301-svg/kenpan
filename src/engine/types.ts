@@ -342,6 +342,8 @@ export interface DocumentInspectionResult {
   sourceFormat: SourceFileFormat;
   pdfVersion: string | null;
   creator: string | null;
+  /** 検査完了日時（ISO 8601） */
+  inspectedAt: string;
   pageCount: number;
   pages: PageGeometry[];
   plates: PlateInfo[];

@@ -417,6 +417,7 @@ export async function inspectDocument(
       sourceFormat,
       pdfVersion,
       creator: pdfDoc.getMetaData(mupdf.Document.META_INFO_CREATOR) ?? null,
+      inspectedAt: new Date().toISOString(),
       pageCount,
       pages,
       plates: classifiedPlates,

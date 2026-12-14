@@ -254,9 +254,7 @@ export class PreflightWorkerClient {
       {
         type: 'generate-pdf-report',
         documentId,
-        fileName: fileIfReloadNeeded?.name,
         buffer,
-        declaredSizeBytes: fileIfReloadNeeded?.size,
         result,
         profile,
         generatedAt,

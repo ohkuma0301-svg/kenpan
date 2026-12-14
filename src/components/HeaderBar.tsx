@@ -59,25 +59,61 @@ export function HeaderBar({
 }: HeaderBarProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const [isExportMenuOpen, setIsExportMenuOpen] = useState(false);
+
+  // ローディング開始・PDF 生成開始・ドキュメント破棄時はメニューを強制クローズする
+  useEffect(() => {
+    if (isLoading || isExportingPdf || !document) {
+      setIsExportMenuOpen(false);
+    }
+  }, [isLoading, isExportingPdf, document]);
 
   useEffect(() => {
     if (!isExportMenuOpen) return;
-    const handleClickOutside = (e: MouseEvent) => {
+    menuItemRefs.current[0]?.focus();
+
+    const handleClickOutside = (e: PointerEvent) => {
       if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
         setIsExportMenuOpen(false);
       }
     };
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setIsExportMenuOpen(false);
+      if (e.key === 'Escape') {
+        setIsExportMenuOpen(false);
+        exportTriggerRef.current?.focus();
+      }
     };
-    window.addEventListener('mousedown', handleClickOutside);
+    window.addEventListener('pointerdown', handleClickOutside);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('pointerdown', handleClickOutside);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isExportMenuOpen]);
+
+  const handleExportMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = menuItemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
+    if (items.length === 0) return;
+    const currentIdx = items.indexOf(window.document.activeElement as HTMLButtonElement);
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      items[(currentIdx + 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      items[(currentIdx - 1 + items.length) % items.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      items[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (e.key === 'Tab') {
+      setIsExportMenuOpen(false);
+    }
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
@@ -194,11 +230,15 @@ export function HeaderBar({
         {document && (
           <div ref={exportMenuRef} className="relative">
             <button
+              ref={exportTriggerRef}
+              id="report-export-trigger"
               type="button"
               disabled={isLoading || isExportingPdf}
               onClick={() => setIsExportMenuOpen((open) => !open)}
+              aria-label="レポート出力メニュー"
               aria-haspopup="menu"
               aria-expanded={isExportMenuOpen}
+              aria-controls="report-export-menu"
               className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-600/20 px-2.5 py-1.5 text-xs font-medium text-emerald-200 transition hover:bg-emerald-600/30 disabled:cursor-not-allowed disabled:opacity-50"
               title="検版レポート（ビジュアル PDF / CSV / JSON）をブラウザ内でローカル生成してダウンロード"
             >
@@ -213,19 +253,25 @@ export function HeaderBar({
               <ChevronDown className="h-3 w-3 text-emerald-300/80" />
             </button>
 
-            {isExportMenuOpen && (
+            {isExportMenuOpen && !isLoading && !isExportingPdf && (
               <div
+                id="report-export-menu"
                 role="menu"
-                className="absolute right-0 z-40 mt-1.5 w-64 overflow-hidden rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs shadow-2xl"
+                aria-labelledby="report-export-trigger"
+                onKeyDown={handleExportMenuKeyDown}
+                className="absolute right-0 z-40 mt-1.5 w-64 max-w-[calc(100vw-1rem)] overflow-hidden rounded-lg border border-slate-700 bg-slate-900 py-1 text-xs shadow-2xl"
               >
                 <button
+                  ref={(el) => {
+                    menuItemRefs.current[0] = el;
+                  }}
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setIsExportMenuOpen(false);
                     onExportPdf();
                   }}
-                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800 focus-visible:bg-slate-800 focus-visible:outline-none"
                 >
                   <FileText className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                   <div>
@@ -237,13 +283,16 @@ export function HeaderBar({
                 </button>
 
                 <button
+                  ref={(el) => {
+                    menuItemRefs.current[1] = el;
+                  }}
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setIsExportMenuOpen(false);
                     onExportCsv();
                   }}
-                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800 focus-visible:bg-slate-800 focus-visible:outline-none"
                 >
                   <FileSpreadsheet className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
                   <div>
@@ -255,13 +304,16 @@ export function HeaderBar({
                 </button>
 
                 <button
+                  ref={(el) => {
+                    menuItemRefs.current[2] = el;
+                  }}
                   type="button"
                   role="menuitem"
                   onClick={() => {
                     setIsExportMenuOpen(false);
                     onExportJson();
                   }}
-                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800"
+                  className="flex w-full cursor-pointer items-start gap-2.5 px-3 py-2 text-left transition hover:bg-slate-800 focus-visible:bg-slate-800 focus-visible:outline-none"
                 >
                   <FileCode2 className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
                   <div>

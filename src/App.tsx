@@ -85,6 +85,8 @@ export function App() {
   const sessionGenRef = useRef(0);
   /** ファイル切替・ページ切替・再検査の競合で古い応答を破棄するための単調増加シーケンス */
   const viewRequestSeqRef = useRef(0);
+  /** PDF レポート出力の最新要求シーケンス */
+  const exportSeqRef = useRef(0);
   const rootDragCounterRef = useRef(0);
 
   const [customProfiles, setCustomProfiles] = useState<CheckProfile[]>([]);
@@ -404,6 +406,7 @@ export function App() {
                   ...q,
                   status: 'done',
                   result,
+                  appliedProfile: profileSnapshot,
                   thumbnails: thumbnails ?? [],
                   error: undefined,
                   lastAccessedAtMs: Date.now(),
@@ -494,6 +497,7 @@ export function App() {
   const handleClearAllData = useCallback(async () => {
     sessionGenRef.current += 1;
     viewRequestSeqRef.current += 1;
+    exportSeqRef.current += 1;
     const prevItems = queueItemsRef.current;
     setQueueItems([]);
     setActiveQueueId(null);
@@ -502,6 +506,7 @@ export function App() {
     setError(null);
     setProgress(null);
     setIsLoading(false);
+    setIsExportingPdf(false);
     releaseQueueItemReferences(prevItems);
 
     const client = clientRef.current;
@@ -563,6 +568,7 @@ export function App() {
               ? {
                   ...q,
                   result,
+                  appliedProfile: profile,
                   plateRoleOverrides: overrides,
                   lastAccessedAtMs: Date.now(),
                 }
@@ -847,46 +853,76 @@ export function App() {
 
   const handleExportCsv = useCallback(() => {
     if (!documentResult) return;
-    const csv = generateCsvReport(documentResult, activeProfile);
+    const reportProfile = activeQueueItem?.appliedProfile ?? activeProfile;
+    const csv = generateCsvReport(documentResult, reportProfile);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     triggerBlobDownload(blob, buildReportFileName(documentResult.fileName, 'csv'));
-  }, [documentResult, activeProfile]);
+  }, [documentResult, activeQueueItem, activeProfile]);
 
   const handleExportJson = useCallback(() => {
     if (!documentResult) return;
-    const json = generateJsonReport(documentResult, activeProfile);
+    const reportProfile = activeQueueItem?.appliedProfile ?? activeProfile;
+    const json = generateJsonReport(documentResult, reportProfile);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     triggerBlobDownload(blob, buildReportFileName(documentResult.fileName, 'json'));
-  }, [documentResult, activeProfile]);
+  }, [documentResult, activeQueueItem, activeProfile]);
 
   const handleExportPdf = useCallback(async () => {
     const client = clientRef.current;
     const currentItem = queueItemsRef.current.find((q) => q.id === activeQueueIdRef.current);
     if (!client || !currentItem || !currentItem.result || !currentItem.file) return;
 
+    // 処理途中のキュー削除・切替・プロファイル変更に影響されないよう開始時にスナップショットする
+    const targetItemId = currentItem.id;
+    const targetResult = currentItem.result;
+    const targetFile = currentItem.file;
+    const targetProfile = currentItem.appliedProfile ?? activeProfile;
     const gen = sessionGenRef.current;
+    const expSeq = ++exportSeqRef.current;
+
     setIsExportingPdf(true);
     setError(null);
+    setProgress({
+      stage: 'rendering',
+      message: 'ビジュアル PDF レポートを生成しています...',
+      percent: 25,
+    });
     try {
       const fileIfReloadNeeded =
-        workerLoadedQueueIdRef.current !== currentItem.id ? currentItem.file : undefined;
+        workerLoadedQueueIdRef.current !== targetItemId ? targetFile : undefined;
       const pdfBytes = await client.generatePdfReport(
-        currentItem.id,
-        currentItem.result,
-        activeProfile,
-        undefined,
+        targetItemId,
+        targetResult,
+        targetProfile,
+        (p) => {
+          if (sessionGenRef.current === gen && exportSeqRef.current === expSeq) {
+            setProgress(p);
+          }
+        },
         fileIfReloadNeeded,
       );
-      if (sessionGenRef.current !== gen) return;
-      const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
-      triggerBlobDownload(blob, buildReportFileName(currentItem.result.fileName, 'pdf'));
+      // 完了前に即時削除または個別削除されていた場合はダウンロードを抑止する
+      if (
+        sessionGenRef.current !== gen ||
+        exportSeqRef.current !== expSeq ||
+        !queueItemsRef.current.some((q) => q.id === targetItemId)
+      ) {
+        return;
+      }
+      const blob = new Blob([pdfBytes as Uint8Array<ArrayBuffer>], { type: 'application/pdf' });
+      triggerBlobDownload(blob, buildReportFileName(targetResult.fileName, 'pdf'));
     } catch (err) {
-      if (sessionGenRef.current === gen) {
+      if (
+        sessionGenRef.current === gen &&
+        exportSeqRef.current === expSeq &&
+        activeQueueIdRef.current === targetItemId
+      ) {
         setError(toPreflightError(err, 'PDF レポートの生成中にエラーが発生しました'));
       }
     } finally {
-      if (sessionGenRef.current === gen) {
+      if (sessionGenRef.current === gen && exportSeqRef.current === expSeq) {
         setIsExportingPdf(false);
+        setProgress(null);
       }
     }
   }, [activeProfile]);
@@ -985,7 +1021,7 @@ export function App() {
       <FileQueueBar
         items={queueItems}
         activeQueueId={activeQueueId}
-        isBusy={isLoading}
+        isBusy={isLoading || isExportingPdf}
         onSelectQueueItem={handleSelectQueueItem}
         onRemoveQueueItem={handleRemoveQueueItem}
       />

@@ -58,10 +58,12 @@ export function formatBboxMm(bboxPt?: BoxRectPt): string {
 
 /**
  * RFC 4180 準拠 CSV セルエスケープ。
- * Excel での CSV インジェクション（先頭 =, +, -, @）を防ぐため安全にクォートしつつ保護する。
+ * 純粋な数値リテラル（例: -1.5）は汚さず、数式インジェクション（先頭空白付きの =, +, -, @ やタブ/改行開始）を保護する。
  */
-function escapeCsvCell(raw: string): string {
-  const safe = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+export function escapeCsvCell(raw: string): string {
+  const isPureNumber = /^[+-]?\d+(\.\d+)?$/.test(raw.trim());
+  const isFormulaRisk = !isPureNumber && (/^\s*[=+\-@]/.test(raw) || /^[\t\r\n]/.test(raw));
+  const safe = isFormulaRisk ? `'${raw}` : raw;
   if (/[",\r\n]/.test(safe)) {
     return `"${safe.replace(/"/g, '""')}"`;
   }
@@ -124,10 +126,27 @@ export function generateJsonReport(
   profile: CheckProfile,
   generatedAt = new Date().toISOString(),
 ): string {
+  const numberedIssues = result.issues.map((issue, idx) => ({
+    number: idx + 1,
+    id: issue.id,
+    pageNumber: issue.pageNumber,
+    ruleId: issue.ruleId,
+    severity: issue.severity,
+    severityLabel: ISSUE_SEVERITY_LABELS[issue.severity],
+    category: issue.category,
+    categoryLabel: ISSUE_CATEGORY_LABELS[issue.category],
+    title: issue.title,
+    detail: issue.detail,
+    measuredValue: issue.measuredValue ?? null,
+    thresholdValue: issue.thresholdValue ?? null,
+    barcodeId: issue.barcodeId ?? null,
+    bboxPt: issue.bboxPt ?? null,
+    bboxMm: formatBboxMm(issue.bboxPt) || null,
+    recommendation: issue.recommendation,
+  }));
+
   const pages = result.pages.map((page) => {
-    const pageIssues = result.issues
-      .map((issue, idx) => ({ number: idx + 1, ...issue }))
-      .filter((issue) => issue.pageNumber === page.pageNumber);
+    const pageIssues = numberedIssues.filter((issue) => issue.pageNumber === page.pageNumber);
     return {
       pageNumber: page.pageNumber,
       hasTrimBox: page.hasTrimBox,
@@ -138,27 +157,13 @@ export function generateJsonReport(
       bleedMarginsMm: page.bleedMarginsMm,
       errorCount: pageIssues.filter((i) => i.severity === 'error').length,
       warningCount: pageIssues.filter((i) => i.severity === 'warning').length,
-      issues: pageIssues.map((i) => ({
-        number: i.number,
-        id: i.id,
-        ruleId: i.ruleId,
-        severity: i.severity,
-        severityLabel: ISSUE_SEVERITY_LABELS[i.severity],
-        category: i.category,
-        categoryLabel: ISSUE_CATEGORY_LABELS[i.category],
-        title: i.title,
-        detail: i.detail,
-        measuredValue: i.measuredValue ?? null,
-        thresholdValue: i.thresholdValue ?? null,
-        bboxPt: i.bboxPt ?? null,
-        bboxMm: formatBboxMm(i.bboxPt) || null,
-        recommendation: i.recommendation,
-      })),
+      infoCount: pageIssues.filter((i) => i.severity === 'info').length,
+      issues: pageIssues,
     };
   });
 
-  const tacIssues = result.issues.filter((i) => i.category === 'tac');
-  const halftoneIssues = result.issues.filter((i) => i.category === 'halftone');
+  const tacIssues = numberedIssues.filter((i) => i.category === 'tac');
+  const halftoneIssues = numberedIssues.filter((i) => i.category === 'halftone');
 
   const payload = {
     schemaVersion: REPORT_SCHEMA_VERSION,
@@ -169,6 +174,7 @@ export function generateJsonReport(
       sourceFormat: result.sourceFormat,
       pdfVersion: result.pdfVersion,
       creator: result.creator,
+      inspectedAt: result.inspectedAt,
       pageCount: result.pageCount,
     },
     profile: {
@@ -195,10 +201,28 @@ export function generateJsonReport(
       classificationSource: plate.classificationSource,
       classificationSourceLabel: CLASSIFICATION_SOURCE_LABELS[plate.classificationSource],
       eskoInkType: plate.eskoInkType ?? null,
+      layerNames: plate.layerNames,
       usedOnPages: plate.usedOnPages,
     })),
     pages,
-    barcodes: result.barcodes,
+    issues: numberedIssues,
+    barcodes: result.barcodes.map((b) => ({
+      id: b.id,
+      pageNumber: b.pageNumber,
+      format: b.format,
+      text: b.text,
+      widthMm: b.widthMm,
+      heightMm: b.heightMm,
+      magnification: b.magnification ?? null,
+      checkDigitValid: b.checkDigitValid,
+      usedArtworkPlates: b.usedArtworkPlates,
+      quietZoneLeftMm: b.quietZoneLeftMm ?? null,
+      quietZoneRightMm: b.quietZoneRightMm ?? null,
+      quietZoneRequiredLeftMm: b.quietZoneRequiredLeftMm ?? null,
+      quietZoneRequiredRightMm: b.quietZoneRequiredRightMm ?? null,
+      bboxPt: b.bboxPt,
+      bboxMm: formatBboxMm(b.bboxPt),
+    })),
     tacAndHalftoneSummary: {
       maxTacLimitPercent: result.appliedRuleConfig.maxTacPercent,
       minHighlightDotPercent: result.appliedRuleConfig.minHighlightDotPercent,
@@ -210,12 +234,17 @@ export function generateJsonReport(
         .length,
       shadowIssueCount: halftoneIssues.filter((i) => i.ruleId === 'shadow-dot-too-high').length,
       issues: [...tacIssues, ...halftoneIssues].map((i) => ({
+        number: i.number,
+        id: i.id,
         pageNumber: i.pageNumber,
         ruleId: i.ruleId,
         severity: i.severity,
+        severityLabel: i.severityLabel,
         title: i.title,
-        measuredValue: i.measuredValue ?? null,
-        thresholdValue: i.thresholdValue ?? null,
+        measuredValue: i.measuredValue,
+        thresholdValue: i.thresholdValue,
+        bboxPt: i.bboxPt,
+        bboxMm: i.bboxMm,
       })),
     },
   };
@@ -224,7 +253,7 @@ export function generateJsonReport(
 }
 
 /**
- * ダウンロードファイル名用の安全なベース名を生成する（拡張子除去・禁止文字置換）。
+ * ダウンロードファイル名用の安全なベース名を生成する（拡張子・制御文字・禁止文字・末尾ドット除去、秒単位タイムスタンプ）。
  */
 export function buildReportFileName(
   sourceFileName: string,
@@ -233,9 +262,10 @@ export function buildReportFileName(
 ): string {
   const base = sourceFileName
     .replace(/\.[^.]+$/, '')
-    .replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/[\u0000-\u001F\u007F\\/:*?"<>|]/g, '_')
+    .replace(/[. ]+$/g, '')
     .slice(0, 80);
   const pad = (n: number) => String(n).padStart(2, '0');
-  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}`;
+  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}_${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
   return `kenpan_report_${base || 'document'}_${stamp}.${ext}`;
 }

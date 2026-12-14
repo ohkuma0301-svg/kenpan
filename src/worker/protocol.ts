@@ -60,9 +60,7 @@ export type WorkerRequest =
       id: number;
       type: 'generate-pdf-report';
       documentId: string;
-      fileName?: string;
       buffer?: ArrayBuffer;
-      declaredSizeBytes?: number;
       result: DocumentInspectionResult;
       profile: CheckProfile;
       generatedAt?: string;

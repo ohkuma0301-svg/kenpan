@@ -14,6 +14,7 @@ import {
 import {
   CheckProfile,
   DocumentInspectionResult,
+  IssueSeverity,
   PageGeometry,
   PreflightIssue,
 } from './types';
@@ -139,21 +140,77 @@ export function renderPageReportSnapshots(
   }
 }
 
+function clamp01(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, v));
+}
+
 function sanitizePdfText(text: string): string {
-  // 制御文字（改行以外）を除去し、タブはスペースへ正規化
-  return text.replace(/\r\n/g, '\n').replace(/\t/g, '  ').replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '');
+  return text
+    .replace(/\r\n/g, '\n')
+    .replace(/\t/g, '  ')
+    .replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, '');
+}
+
+/**
+ * フォントでエンコードできない絵文字やサロゲートペア・未収録文字を事前に '?' へ置換する。
+ */
+function sanitizeForFont(font: PDFFont, raw: string): string {
+  const cleaned = sanitizePdfText(raw);
+  try {
+    font.widthOfTextAtSize(cleaned, 10);
+    return cleaned;
+  } catch {
+    const chars: string[] = [];
+    for (const ch of Array.from(cleaned)) {
+      if (ch === '\n') {
+        chars.push(ch);
+        continue;
+      }
+      try {
+        font.widthOfTextAtSize(ch, 10);
+        chars.push(ch);
+      } catch {
+        chars.push('?');
+      }
+    }
+    return chars.join('');
+  }
 }
 
 function safeTextWidth(font: PDFFont, text: string, size: number): number {
   try {
     return font.widthOfTextAtSize(text, size);
   } catch {
-    return text.length * size * 0.7;
+    return Array.from(text).length * size * 0.95;
   }
 }
 
+function truncateTextToWidth(
+  font: PDFFont,
+  rawText: string,
+  fontSize: number,
+  maxWidth: number,
+): string {
+  const safe = sanitizeForFont(font, rawText).replace(/\n/g, ' ');
+  if (safeTextWidth(font, safe, fontSize) <= maxWidth) {
+    return safe;
+  }
+  const ellipsis = '…';
+  const ellipsisW = safeTextWidth(font, ellipsis, fontSize);
+  let out = '';
+  for (const ch of Array.from(safe)) {
+    const candidate = out + ch;
+    if (safeTextWidth(font, candidate, fontSize) + ellipsisW > maxWidth) {
+      break;
+    }
+    out = candidate;
+  }
+  return out + ellipsis;
+}
+
 function wrapText(font: PDFFont, rawText: string, fontSize: number, maxWidth: number): string[] {
-  const cleaned = sanitizePdfText(rawText);
+  const cleaned = sanitizeForFont(font, rawText);
   const paragraphs = cleaned.split('\n');
   const lines: string[] = [];
 
@@ -193,24 +250,51 @@ function formatBytes(bytes: number): string {
   return `${bytes} B`;
 }
 
+/** 連続ページ番号をコンパクト表現（例: P.1-3, P.5）へ圧縮する */
+function formatCompactPageList(pages: readonly number[]): string {
+  if (pages.length === 0) return '-';
+  const sorted = [...new Set(pages)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = sorted[i];
+    if (cur === prev + 1) {
+      prev = cur;
+    } else {
+      parts.push(start === prev ? `P.${start}` : `P.${start}-${prev}`);
+      start = cur;
+      prev = cur;
+    }
+  }
+  parts.push(start === prev ? `P.${start}` : `P.${start}-${prev}`);
+  return parts.join(', ');
+}
+
+function severityAccentColor(severity: IssueSeverity) {
+  if (severity === 'error') return rgb(0.88, 0.16, 0.28);
+  if (severity === 'warning') return rgb(0.84, 0.52, 0.04);
+  return rgb(0.12, 0.44, 0.76);
+}
+
 function statusLabelAndColor(status: DocumentInspectionResult['summary']['status']) {
   if (status === 'ng') {
     return {
       label: 'NG（要修正）',
-      bg: rgb(0.95, 0.25, 0.35),
+      bg: rgb(0.92, 0.22, 0.32),
       text: rgb(1, 1, 1),
     };
   }
   if (status === 'warning') {
     return {
       label: '警告（要確認）',
-      bg: rgb(0.92, 0.62, 0.08),
+      bg: rgb(0.88, 0.58, 0.06),
       text: rgb(1, 1, 1),
     };
   }
   return {
     label: 'OK（合格）',
-    bg: rgb(0.08, 0.68, 0.45),
+    bg: rgb(0.08, 0.65, 0.44),
     text: rgb(1, 1, 1),
   };
 }
@@ -224,15 +308,18 @@ function drawSafeText(
   size: number,
   color = rgb(0.12, 0.16, 0.22),
 ): void {
-  const safe = sanitizePdfText(text).replace(/\n/g, ' ');
+  const safe = sanitizeForFont(font, text).replace(/\n/g, ' ');
   if (!safe) return;
   try {
     page.drawText(safe, { x, y, size, font, color });
   } catch {
-    // フォントに存在しない絵文字や特殊記号が混ざった場合は ASCII 相当へフォールバック
-    const fallback = safe.replace(/[^\u0020-\u007E\u3000-\u30FF\u4E00-\u9FFF\uFF00-\uFFEF]/g, '?');
-    if (fallback) {
-      page.drawText(fallback, { x, y, size, font, color });
+    try {
+      const asciiFallback = safe.replace(/[^\u0020-\u007E]/g, '?');
+      if (asciiFallback) {
+        page.drawText(asciiFallback, { x, y, size, font, color });
+      }
+    } catch {
+      // 絶対に PDF 生成全体を落とさない
     }
   }
 }
@@ -248,7 +335,6 @@ function drawPagePreviewWithMarkers(
   frameW: number,
   frameH: number,
 ): void {
-  // 背景枠
   reportPage.drawRectangle({
     x: frameX,
     y: frameY,
@@ -260,11 +346,13 @@ function drawPagePreviewWithMarkers(
   });
 
   const pad = 10;
-  const availW = frameW - pad * 2;
-  const availH = frameH - pad * 2;
-  const scale = Math.min(availW / embeddedPng.width, availH / embeddedPng.height);
-  const drawW = embeddedPng.width * scale;
-  const drawH = embeddedPng.height * scale;
+  const availW = Math.max(1, frameW - pad * 2);
+  const availH = Math.max(1, frameH - pad * 2);
+  const imgNaturalW = Math.max(1, embeddedPng.width);
+  const imgNaturalH = Math.max(1, embeddedPng.height);
+  const scale = Math.min(availW / imgNaturalW, availH / imgNaturalH);
+  const drawW = imgNaturalW * scale;
+  const drawH = imgNaturalH * scale;
   const imgX = frameX + (frameW - drawW) / 2;
   const imgY = frameY + (frameH - drawH) / 2;
 
@@ -275,7 +363,6 @@ function drawPagePreviewWithMarkers(
     height: drawH,
   });
 
-  // ページ外枠線
   reportPage.drawRectangle({
     x: imgX,
     y: imgY,
@@ -290,18 +377,27 @@ function drawPagePreviewWithMarkers(
   const sx = drawW / mediaW;
   const sy = drawH / mediaH;
 
-  const toPdfRect = (box: { x0: number; y0: number; x1: number; y1: number }) => {
-    const rx = imgX + box.x0 * sx;
-    const rw = Math.max(4, (box.x1 - box.x0) * sx);
-    const rh = Math.max(4, (box.y1 - box.y0) * sy);
-    // geometry / issue の bboxPt は左上原点、pdf-lib は左下原点のため Y 反転
-    const ry = imgY + drawH - box.y1 * sy;
+  /** MediaBox 上原点 pt 座標をプレビュー画像枠内へ正規化＆クリップして PDF 下原点座標へ変換 */
+  const toClampedPdfRect = (box: { x0: number; y0: number; x1: number; y1: number }) => {
+    const bx0 = Math.max(0, Math.min(mediaW, Math.min(box.x0, box.x1)));
+    const bx1 = Math.max(0, Math.min(mediaW, Math.max(box.x0, box.x1)));
+    const by0 = Math.max(0, Math.min(mediaH, Math.min(box.y0, box.y1)));
+    const by1 = Math.max(0, Math.min(mediaH, Math.max(box.y0, box.y1)));
+
+    const rawW = (bx1 - bx0) * sx;
+    const rawH = (by1 - by0) * sy;
+    const rw = Math.min(drawW, Math.max(4, rawW));
+    const rh = Math.min(drawH, Math.max(4, rawH));
+
+    const centerX = imgX + ((bx0 + bx1) / 2) * sx;
+    const centerY = imgY + drawH - ((by0 + by1) / 2) * sy;
+    const rx = Math.max(imgX, Math.min(imgX + drawW - rw, centerX - rw / 2));
+    const ry = Math.max(imgY, Math.min(imgY + drawH - rh, centerY - rh / 2));
     return { x: rx, y: ry, width: rw, height: rh };
   };
 
-  // BleedBox（ピンク枠）
   if (geometry.hasBleedBox) {
-    const bleed = toPdfRect(geometry.bleedBoxPt);
+    const bleed = toClampedPdfRect(geometry.bleedBoxPt);
     reportPage.drawRectangle({
       ...bleed,
       borderColor: rgb(0.92, 0.32, 0.6),
@@ -310,9 +406,8 @@ function drawPagePreviewWithMarkers(
     });
   }
 
-  // TrimBox（シアン枠）
   if (geometry.hasTrimBox) {
-    const trim = toPdfRect(geometry.trimBoxPt);
+    const trim = toClampedPdfRect(geometry.trimBoxPt);
     reportPage.drawRectangle({
       ...trim,
       borderColor: rgb(0.06, 0.68, 0.82),
@@ -320,12 +415,10 @@ function drawPagePreviewWithMarkers(
     });
   }
 
-  // NG / 警告マーカー＆番号バッジ
   for (const { number, issue } of numberedPageIssues) {
     if (!issue.bboxPt) continue;
-    const r = toPdfRect(issue.bboxPt);
-    const isErr = issue.severity === 'error';
-    const stroke = isErr ? rgb(0.9, 0.14, 0.25) : rgb(0.88, 0.56, 0.04);
+    const r = toClampedPdfRect(issue.bboxPt);
+    const stroke = severityAccentColor(issue.severity);
 
     reportPage.drawRectangle({
       x: r.x,
@@ -341,8 +434,8 @@ function drawPagePreviewWithMarkers(
     const badgeLabel = `#${number}`;
     const badgeW = Math.max(16, safeTextWidth(font, badgeLabel, 7) + 6);
     const badgeH = 11;
-    const badgeX = Math.min(imgX + drawW - badgeW, Math.max(imgX, r.x));
-    const badgeY = Math.min(imgY + drawH - badgeH, r.y + r.height + 1);
+    const badgeX = Math.max(imgX, Math.min(imgX + drawW - badgeW, r.x));
+    const badgeY = Math.max(imgY, Math.min(imgY + drawH - badgeH, r.y + r.height + 1));
 
     reportPage.drawRectangle({
       x: badgeX,
@@ -362,11 +455,18 @@ export interface VisualPdfReportInput {
   generatedAt?: string;
 }
 
+interface DetailLineItem {
+  text: string;
+  size: number;
+  lineStep: number;
+  color: ReturnType<typeof rgb>;
+}
+
 /**
  * 日本語フォント埋め込みビジュアル検版 PDF レポートを生成する。
- * - 1 ページ目: 表紙・基本情報・総合判定・使用版一覧・合格チェック一覧
- * - 2〜N+1 ページ目: 全ページの NG/警告マーカー付きプレビュー画像＋ページ概要
- * - 以降: 全指摘の詳細カード（番号・重要度・カテゴリ・実測値/基準値・座標・原因・修正ガイド）
+ * - 表紙・総合サマリー（基本情報・検査日時・判定カード・全ページサマリー・使用版一覧・合格チェック一覧）
+ * - 全ページの NG/警告マーカー付きプレビュー画像ページ
+ * - 全指摘の詳細カード一覧（極長カードでも行単位で安全に改ページ分割）
  */
 export async function generateVisualPdfReport(input: VisualPdfReportInput): Promise<Uint8Array> {
   const { pdfBytes, result, profile } = input;
@@ -383,7 +483,7 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
   pdfDoc.setCreator('Kenpan パッケージ印刷適性チェック');
   pdfDoc.setProducer('Kenpan (pdf-lib)');
 
-  // @pdf-lib/fontkit の TTF サブセット化は一部 CJK TTF の複合グリフ輪郭を破損するため、完全フォント埋め込みを使用する
+  // @pdf-lib/fontkit の TTF サブセット化は一部 CJK TTF の複合グリフ輪郭を破損するため完全フォント埋め込みを使用
   const font = await pdfDoc.embedFont(fontBytes, { subset: false });
   const numberedIssues = result.issues.map((issue, idx) => ({ number: idx + 1, issue }));
 
@@ -393,12 +493,19 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
   let page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
   let cursorY = A4_HEIGHT - MARGIN;
 
+  const ensureSpace = (neededHeight: number): void => {
+    if (cursorY - neededHeight < FOOTER_SAFE_Y) {
+      page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
+      cursorY = A4_HEIGHT - MARGIN;
+    }
+  };
+
   // ヘッダー帯
   page.drawRectangle({
     x: MARGIN,
-    y: cursorY - 54,
+    y: cursorY - 56,
     width: CONTENT_WIDTH,
-    height: 54,
+    height: 56,
     color: rgb(0.08, 0.13, 0.22),
   });
   drawSafeText(
@@ -407,16 +514,16 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
     'Kenpan パッケージ印刷適性チェック 検版レポート',
     MARGIN + 14,
     cursorY - 24,
-    14,
+    13.5,
     rgb(1, 1, 1),
   );
   drawSafeText(
     page,
     font,
-    `レポート作成日時: ${formatDateTimeJp(generatedAt)}  |  ブラウザ完結ローカル生成`,
+    `検査日時: ${formatDateTimeJp(result.inspectedAt)}  |  レポート出力: ${formatDateTimeJp(generatedAt)}`,
     MARGIN + 14,
-    cursorY - 42,
-    8.5,
+    cursorY - 43,
+    8.2,
     rgb(0.75, 0.83, 0.92),
   );
 
@@ -424,7 +531,7 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
   const statusW = 104;
   page.drawRectangle({
     x: MARGIN + CONTENT_WIDTH - statusW - 12,
-    y: cursorY - 40,
+    y: cursorY - 41,
     width: statusW,
     height: 26,
     color: badge.bg,
@@ -434,31 +541,39 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
     font,
     badge.label,
     MARGIN + CONTENT_WIDTH - statusW - 4,
-    cursorY - 31,
+    cursorY - 32,
     10.5,
     badge.text,
   );
 
-  cursorY -= 70;
+  cursorY -= 68;
 
-  // 基本情報ボックス
+  // 基本情報ボックス（全行折り返し＋動的高さ）
   const metaRows: Array<[string, string]> = [
     ['対象ファイル名', result.fileName],
     [
       'ファイル情報',
       `${formatBytes(result.fileSizeBytes)} / ${result.pageCount} ページ / PDF ${result.pdfVersion ?? '不明'} (${result.sourceFormat === 'ai-pdf-compatible' ? 'PDF 互換 .ai' : 'PDF'})`,
     ],
-    [
-      '適用プロファイル',
-      `${profile.name}（${PRINT_METHOD_LABELS[profile.printMethod]}）`,
-    ],
+    ['検査日時', formatDateTimeJp(result.inspectedAt)],
+    ['適用プロファイル', `${profile.name}（${PRINT_METHOD_LABELS[profile.printMethod]}）`],
     [
       '主要基準値',
       `塗り足し ${result.appliedRuleConfig.minBleedMm}mm / 画像 ${result.appliedRuleConfig.minImageDpi}dpi / 最小線幅 ${result.appliedRuleConfig.minLineWidthMm}mm / TAC上限 ${result.appliedRuleConfig.maxTacPercent}% / 版数上限 ${result.appliedRuleConfig.maxPlateCount}版`,
     ],
   ];
 
-  const metaBoxH = metaRows.length * 19 + 14;
+  const metaValWidth = CONTENT_WIDTH - 122;
+  const wrappedMetaRows = metaRows.map(([k, v]) => ({
+    key: k,
+    lines: wrapText(font, v, 8.2, metaValWidth),
+  }));
+  const metaLineStep = 12;
+  const metaRowGap = 5;
+  const metaBoxH =
+    14 +
+    wrappedMetaRows.reduce((acc, r) => acc + r.lines.length * metaLineStep + metaRowGap, 0);
+
   page.drawRectangle({
     x: MARGIN,
     y: cursorY - metaBoxH,
@@ -469,14 +584,16 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
     borderWidth: 0.75,
   });
 
-  let rowY = cursorY - 18;
-  for (const [k, v] of metaRows) {
-    drawSafeText(page, font, k, MARGIN + 10, rowY, 8.5, rgb(0.38, 0.44, 0.52));
-    const wrappedVal = wrapText(font, v, 8.5, CONTENT_WIDTH - 120);
-    drawSafeText(page, font, wrappedVal[0], MARGIN + 108, rowY, 8.5, rgb(0.1, 0.14, 0.2));
-    rowY -= 19;
+  let rowY = cursorY - 16;
+  for (const row of wrappedMetaRows) {
+    drawSafeText(page, font, row.key, MARGIN + 10, rowY, 8.2, rgb(0.38, 0.44, 0.52));
+    for (const line of row.lines) {
+      drawSafeText(page, font, line, MARGIN + 108, rowY, 8.2, rgb(0.1, 0.14, 0.2));
+      rowY -= metaLineStep;
+    }
+    rowY -= metaRowGap;
   }
-  cursorY -= metaBoxH + 14;
+  cursorY -= metaBoxH + 12;
 
   // 判定サマリーカード（5 列）
   const cards: Array<{ label: string; value: string; accent: ReturnType<typeof rgb> }> = [
@@ -488,7 +605,7 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
   ];
   const cardGap = 8;
   const cardW = (CONTENT_WIDTH - cardGap * (cards.length - 1)) / cards.length;
-  const cardH = 44;
+  const cardH = 42;
 
   cards.forEach((c, idx) => {
     const cx = MARGIN + idx * (cardW + cardGap);
@@ -508,22 +625,99 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       height: 4,
       color: c.accent,
     });
-    drawSafeText(page, font, c.label, cx + 7, cursorY - 17, 7.5, rgb(0.4, 0.46, 0.54));
-    drawSafeText(page, font, c.value, cx + 7, cursorY - 35, 12, c.accent);
+    drawSafeText(page, font, c.label, cx + 7, cursorY - 16, 7.5, rgb(0.4, 0.46, 0.54));
+    drawSafeText(page, font, c.value, cx + 7, cursorY - 34, 11.5, c.accent);
   });
-  cursorY -= cardH + 18;
+  cursorY -= cardH + 16;
+
+  // 全ページサマリーテーブル（多ページ含む全ページの判定・寸法一覧）
+  ensureSpace(46);
+  drawSafeText(
+    page,
+    font,
+    `全ページサマリー（全 ${result.pageCount} ページ）`,
+    MARGIN,
+    cursorY,
+    10,
+    rgb(0.1, 0.15, 0.24),
+  );
+  cursorY -= 13;
+
+  const drawPageSummaryHeader = (targetPage: PDFPage, y: number) => {
+    targetPage.drawRectangle({
+      x: MARGIN,
+      y: y - 16,
+      width: CONTENT_WIDTH,
+      height: 16,
+      color: rgb(0.92, 0.94, 0.97),
+    });
+    drawSafeText(targetPage, font, 'ページ', MARGIN + 6, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '判定', MARGIN + 58, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, 'NG / 警告', MARGIN + 132, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '仕上がりサイズ', MARGIN + 225, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '塗り足し (上下左右)', MARGIN + 355, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    return y - 18;
+  };
+
+  cursorY = drawPageSummaryHeader(page, cursorY);
+
+  for (const geom of result.pages) {
+    if (cursorY < FOOTER_SAFE_Y + 20) {
+      page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
+      cursorY = A4_HEIGHT - MARGIN;
+      cursorY = drawPageSummaryHeader(page, cursorY);
+    }
+    const pIssues = result.issues.filter((i) => i.pageNumber === geom.pageNumber);
+    const pErr = pIssues.filter((i) => i.severity === 'error').length;
+    const pWarn = pIssues.filter((i) => i.severity === 'warning').length;
+    const pStatus = pErr > 0 ? 'ng' : pWarn > 0 ? 'warning' : 'ok';
+    const pStatusMeta = statusLabelAndColor(pStatus);
+
+    page.drawLine({
+      start: { x: MARGIN, y: cursorY - 14 },
+      end: { x: MARGIN + CONTENT_WIDTH, y: cursorY - 14 },
+      thickness: 0.4,
+      color: rgb(0.88, 0.9, 0.93),
+    });
+    drawSafeText(page, font, `P.${geom.pageNumber}`, MARGIN + 6, cursorY - 11, 7.8);
+    drawSafeText(page, font, pStatusMeta.label, MARGIN + 58, cursorY - 11, 7.8, pStatusMeta.bg);
+    drawSafeText(page, font, `NG ${pErr} / 警告 ${pWarn}`, MARGIN + 132, cursorY - 11, 7.8);
+    drawSafeText(
+      page,
+      font,
+      `${geom.trimSizeMm.width.toFixed(1)}×${geom.trimSizeMm.height.toFixed(1)} mm`,
+      MARGIN + 225,
+      cursorY - 11,
+      7.8,
+    );
+    const bleedStr = geom.hasBleedBox
+      ? `${geom.bleedMarginsMm.top.toFixed(1)}/${geom.bleedMarginsMm.bottom.toFixed(1)}/${geom.bleedMarginsMm.left.toFixed(1)}/${geom.bleedMarginsMm.right.toFixed(1)} mm`
+      : '未設定（BleedBox なし）';
+    drawSafeText(
+      page,
+      font,
+      truncateTextToWidth(font, bleedStr, 7.8, CONTENT_WIDTH - 360),
+      MARGIN + 355,
+      cursorY - 11,
+      7.8,
+    );
+    cursorY -= 15;
+  }
+
+  cursorY -= 14;
 
   // 使用版一覧テーブル
+  ensureSpace(46);
   drawSafeText(
     page,
     font,
     `使用版一覧（全 ${result.plates.length} 版・印刷対象 ${result.summary.printablePlateCount} 版）`,
     MARGIN,
     cursorY,
-    10.5,
+    10,
     rgb(0.1, 0.15, 0.24),
   );
-  cursorY -= 14;
+  cursorY -= 13;
 
   const drawPlateTableHeader = (targetPage: PDFPage, y: number) => {
     targetPage.drawRectangle({
@@ -533,83 +727,100 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       height: 16,
       color: rgb(0.92, 0.94, 0.97),
     });
-    drawSafeText(targetPage, font, '版名', MARGIN + 6, y - 12, 8, rgb(0.25, 0.3, 0.38));
-    drawSafeText(targetPage, font, '役割', MARGIN + 200, y - 12, 8, rgb(0.25, 0.3, 0.38));
-    drawSafeText(targetPage, font, '識別方法', MARGIN + 335, y - 12, 8, rgb(0.25, 0.3, 0.38));
-    drawSafeText(targetPage, font, '使用ページ', MARGIN + 430, y - 12, 8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '版名', MARGIN + 6, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '役割', MARGIN + 200, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '識別方法', MARGIN + 335, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
+    drawSafeText(targetPage, font, '使用ページ', MARGIN + 430, y - 12, 7.8, rgb(0.25, 0.3, 0.38));
     return y - 18;
   };
 
   cursorY = drawPlateTableHeader(page, cursorY);
 
   for (const plate of result.plates) {
-    if (cursorY < FOOTER_SAFE_Y + 24) {
+    if (cursorY < FOOTER_SAFE_Y + 20) {
       page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
       cursorY = A4_HEIGHT - MARGIN;
       cursorY = drawPlateTableHeader(page, cursorY);
     }
     page.drawLine({
-      start: { x: MARGIN, y: cursorY - 15 },
-      end: { x: MARGIN + CONTENT_WIDTH, y: cursorY - 15 },
+      start: { x: MARGIN, y: cursorY - 14 },
+      end: { x: MARGIN + CONTENT_WIDTH, y: cursorY - 14 },
       thickness: 0.4,
       color: rgb(0.88, 0.9, 0.93),
     });
-    // カラーチップ
     page.drawRectangle({
       x: MARGIN + 6,
       y: cursorY - 11,
       width: 7,
       height: 7,
-      color: rgb(plate.previewRgb[0] / 255, plate.previewRgb[1] / 255, plate.previewRgb[2] / 255),
+      color: rgb(
+        clamp01(plate.previewRgb[0] / 255),
+        clamp01(plate.previewRgb[1] / 255),
+        clamp01(plate.previewRgb[2] / 255),
+      ),
       borderColor: rgb(0.5, 0.5, 0.5),
       borderWidth: 0.4,
     });
-    drawSafeText(page, font, plate.name.slice(0, 34), MARGIN + 18, cursorY - 11, 8);
-    drawSafeText(page, font, PLATE_ROLE_LABELS[plate.role], MARGIN + 200, cursorY - 11, 8);
     drawSafeText(
       page,
       font,
-      CLASSIFICATION_SOURCE_LABELS[plate.classificationSource],
+      truncateTextToWidth(font, plate.name, 7.8, 174),
+      MARGIN + 18,
+      cursorY - 11,
+      7.8,
+    );
+    drawSafeText(
+      page,
+      font,
+      truncateTextToWidth(font, PLATE_ROLE_LABELS[plate.role], 7.8, 128),
+      MARGIN + 200,
+      cursorY - 11,
+      7.8,
+    );
+    drawSafeText(
+      page,
+      font,
+      truncateTextToWidth(font, CLASSIFICATION_SOURCE_LABELS[plate.classificationSource], 7.8, 88),
       MARGIN + 335,
       cursorY - 11,
-      8,
+      7.8,
     );
     drawSafeText(
       page,
       font,
-      plate.usedOnPages.map((p) => `P.${p}`).join(', '),
+      truncateTextToWidth(font, formatCompactPageList(plate.usedOnPages), 7.8, CONTENT_WIDTH - 434),
       MARGIN + 430,
       cursorY - 11,
-      8,
+      7.8,
     );
-    cursorY -= 16;
+    cursorY -= 15;
   }
 
   cursorY -= 14;
 
-  // 合格（OK）チェック一覧
+  // 合格（OK）チェック一覧（全行折り返し＋改ページ対応）
   if (result.summary.passedChecks.length > 0) {
-    if (cursorY < FOOTER_SAFE_Y + 60) {
-      page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
-      cursorY = A4_HEIGHT - MARGIN;
-    }
+    ensureSpace(34);
     drawSafeText(
       page,
       font,
       `合格（OK）チェック項目（${result.summary.passedChecks.length} 項目）`,
       MARGIN,
       cursorY,
-      10,
+      9.8,
       rgb(0.06, 0.5, 0.34),
     );
-    cursorY -= 15;
+    cursorY -= 14;
     for (const chk of result.summary.passedChecks) {
-      if (cursorY < FOOTER_SAFE_Y + 20) {
-        page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
-        cursorY = A4_HEIGHT - MARGIN;
+      const chkLines = wrapText(font, `・${chk.title}: ${chk.detail}`, 7.6, CONTENT_WIDTH - 6);
+      for (const line of chkLines) {
+        if (cursorY < FOOTER_SAFE_Y + 14) {
+          page = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
+          cursorY = A4_HEIGHT - MARGIN;
+        }
+        drawSafeText(page, font, line, MARGIN + 4, cursorY, 7.6, rgb(0.18, 0.32, 0.26));
+        cursorY -= 11.5;
       }
-      drawSafeText(page, font, `・${chk.title}: ${chk.detail}`, MARGIN + 4, cursorY, 7.8, rgb(0.18, 0.32, 0.26));
-      cursorY -= 13;
     }
   }
 
@@ -625,20 +836,25 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
     const pageNumberedIssues = numberedIssues.filter((x) => x.issue.pageNumber === geom.pageNumber);
     const pageErrors = pageNumberedIssues.filter((x) => x.issue.severity === 'error').length;
     const pageWarnings = pageNumberedIssues.filter((x) => x.issue.severity === 'warning').length;
+    const pageInfos = pageNumberedIssues.filter((x) => x.issue.severity === 'info').length;
+    const infoSuffix = pageInfos > 0 ? ` / 情報: ${pageInfos} 件` : '';
 
     drawSafeText(
       previewPage,
       font,
-      `ページ ${geom.pageNumber} / ${result.pageCount} プレビュー（NG: ${pageErrors} 件 / 警告: ${pageWarnings} 件）`,
+      `ページ ${geom.pageNumber} / ${result.pageCount} プレビュー（NG: ${pageErrors} 件 / 警告: ${pageWarnings} 件${infoSuffix}）`,
       MARGIN,
       py - 12,
       11.5,
       rgb(0.08, 0.13, 0.22),
     );
+    const bleedInfo = geom.hasBleedBox
+      ? `塗り足し(上下左右): ${geom.bleedMarginsMm.top.toFixed(1)} / ${geom.bleedMarginsMm.bottom.toFixed(1)} / ${geom.bleedMarginsMm.left.toFixed(1)} / ${geom.bleedMarginsMm.right.toFixed(1)} mm`
+      : '塗り足し: 未設定（BleedBox なし）';
     drawSafeText(
       previewPage,
       font,
-      `仕上がり: ${geom.trimSizeMm.width.toFixed(1)}×${geom.trimSizeMm.height.toFixed(1)} mm  |  塗り足し(上下左右): ${geom.bleedMarginsMm.top.toFixed(1)} / ${geom.bleedMarginsMm.bottom.toFixed(1)} / ${geom.bleedMarginsMm.left.toFixed(1)} / ${geom.bleedMarginsMm.right.toFixed(1)} mm`,
+      `仕上がり: ${geom.trimSizeMm.width.toFixed(1)}×${geom.trimSizeMm.height.toFixed(1)} mm  |  ${bleedInfo}`,
       MARGIN,
       py - 27,
       8,
@@ -647,7 +863,7 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
     py -= 36;
 
     const snap = snapshotMap.get(geom.pageNumber);
-    const previewFrameH = 510;
+    const previewFrameH = 500;
     if (snap) {
       const embeddedPng = await pdfDoc.embedPng(snap.pngBytes);
       drawPagePreviewWithMarkers(
@@ -671,23 +887,23 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       '凡例: [水色枠] 仕上がり (TrimBox)   [桃色破線] 塗り足し (BleedBox)   [赤枠 #番号] NG 指摘   [黄枠 #番号] 警告指摘',
       MARGIN,
       py,
-      7.5,
+      7.4,
       rgb(0.4, 0.46, 0.54),
     );
-    py -= 16;
+    py -= 15;
 
-    // 該当ページの指摘クイック一覧（最大 10 件表示、全件は後続の詳細ページへ）
     const pageBarcodes = result.barcodes.filter((b) => b.pageNumber === geom.pageNumber);
-    if (pageBarcodes.length > 0 && py > FOOTER_SAFE_Y + 30) {
+    if (pageBarcodes.length > 0 && py > FOOTER_SAFE_Y + 34) {
       const bcText = pageBarcodes
         .map(
           (b) =>
             `${b.format}: ${b.text} (${b.widthMm.toFixed(1)}×${b.heightMm.toFixed(1)}mm / ${b.usedArtworkPlates.map((p) => `${p.plateName}${p.percent}%`).join('+')})`,
         )
         .join('  |  ');
-      const wrappedBc = wrapText(font, `検出バーコード: ${bcText}`, 7.5, CONTENT_WIDTH);
+      const wrappedBc = wrapText(font, `検出バーコード: ${bcText}`, 7.4, CONTENT_WIDTH);
       for (const line of wrappedBc.slice(0, 2)) {
-        drawSafeText(previewPage, font, line, MARGIN, py, 7.5, rgb(0.14, 0.34, 0.6));
+        if (py < FOOTER_SAFE_Y + 26) break;
+        drawSafeText(previewPage, font, line, MARGIN, py, 7.4, rgb(0.14, 0.34, 0.6));
         py -= 11;
       }
       py -= 4;
@@ -700,27 +916,43 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
         'このページでは NG・警告は検出されませんでした。',
         MARGIN,
         py,
-        8.5,
+        8.4,
         rgb(0.08, 0.56, 0.36),
       );
     } else {
-      for (const { number, issue } of pageNumberedIssues.slice(0, 10)) {
-        if (py < FOOTER_SAFE_Y + 14) break;
-        const sevColor =
-          issue.severity === 'error' ? rgb(0.84, 0.14, 0.25) : rgb(0.78, 0.48, 0.04);
+      // 省略注記 1 行分（13pt）を常に確保しつつ描画可能な件数を厳密にカウント
+      let shownCount = 0;
+      const maxQuickItems = 10;
+      for (let idx = 0; idx < pageNumberedIssues.length && shownCount < maxQuickItems; idx += 1) {
+        const hasMoreAfterThis = idx + 1 < pageNumberedIssues.length;
+        const minRequiredY = hasMoreAfterThis ? FOOTER_SAFE_Y + 25 : FOOTER_SAFE_Y + 12;
+        if (py < minRequiredY) break;
+
+        const { number, issue } = pageNumberedIssues[idx];
+        const sevColor = severityAccentColor(issue.severity);
         const summaryLine = `#${number} [${ISSUE_SEVERITY_LABELS[issue.severity]}] ${ISSUE_CATEGORY_LABELS[issue.category]}: ${issue.title}${issue.measuredValue ? `（実測: ${issue.measuredValue}）` : ''}`;
-        const truncated = wrapText(font, summaryLine, 7.8, CONTENT_WIDTH)[0];
-        drawSafeText(previewPage, font, truncated, MARGIN, py, 7.8, sevColor);
-        py -= 12.5;
-      }
-      if (pageNumberedIssues.length > 10) {
         drawSafeText(
           previewPage,
           font,
-          `…ほか ${pageNumberedIssues.length - 10} 件（全件の詳細は次ページ以降の「指摘詳細一覧」を参照）`,
+          truncateTextToWidth(font, summaryLine, 7.8, CONTENT_WIDTH),
           MARGIN,
           py,
-          7.5,
+          7.8,
+          sevColor,
+        );
+        py -= 12.5;
+        shownCount += 1;
+      }
+
+      const remainingCount = pageNumberedIssues.length - shownCount;
+      if (remainingCount > 0 && py >= FOOTER_SAFE_Y + 4) {
+        drawSafeText(
+          previewPage,
+          font,
+          `…ほか ${remainingCount} 件（全件の詳細は次ページ以降の「指摘詳細一覧」を参照）`,
+          MARGIN,
+          py,
+          7.4,
           rgb(0.45, 0.5, 0.58),
         );
       }
@@ -728,11 +960,10 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
   }
 
   // =========================================================
-  // 3. 指摘詳細一覧ページ（全件・自動改ページ）
+  // 3. 指摘詳細一覧ページ（全件・極長カード行分割対応）
   // =========================================================
   if (numberedIssues.length > 0) {
     let detailPage = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
-    let dy = A4_HEIGHT - MARGIN;
 
     const drawDetailHeader = (targetPage: PDFPage, y: number) => {
       drawSafeText(
@@ -753,9 +984,12 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       return y - 28;
     };
 
-    dy = drawDetailHeader(detailPage, dy);
+    const detailTopY = drawDetailHeader(detailPage, A4_HEIGHT - MARGIN);
+    let dy = detailTopY;
+    const maxSinglePageCardH = detailTopY - FOOTER_SAFE_Y - 4;
 
     for (const { number, issue } of numberedIssues) {
+      const accent = severityAccentColor(issue.severity);
       const titleText = `#${number}  [${ISSUE_SEVERITY_LABELS[issue.severity]}]  P.${issue.pageNumber}  ${ISSUE_CATEGORY_LABELS[issue.category]} — ${issue.title}`;
       const metaParts = [
         issue.measuredValue ? `実測値: ${issue.measuredValue}` : null,
@@ -764,68 +998,102 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       ].filter(Boolean);
       const metaLine = metaParts.join('  /  ');
 
-      const titleLines = wrapText(font, titleText, 8.8, CONTENT_WIDTH - 16);
-      const metaLines = metaLine ? wrapText(font, metaLine, 7.6, CONTENT_WIDTH - 16) : [];
-      const detailLines = wrapText(font, `原因・詳細: ${issue.detail}`, 7.8, CONTENT_WIDTH - 16);
-      const recLines = wrapText(font, `修正ガイド: ${issue.recommendation}`, 7.8, CONTENT_WIDTH - 16);
+      const allLines: DetailLineItem[] = [
+        ...wrapText(font, titleText, 8.8, CONTENT_WIDTH - 16).map((t) => ({
+          text: t,
+          size: 8.8,
+          lineStep: 12,
+          color: accent,
+        })),
+        ...(metaLine
+          ? wrapText(font, metaLine, 7.6, CONTENT_WIDTH - 16).map((t) => ({
+              text: t,
+              size: 7.6,
+              lineStep: 10.5,
+              color: rgb(0.36, 0.42, 0.5),
+            }))
+          : []),
+        ...wrapText(font, `原因・詳細: ${issue.detail}`, 7.8, CONTENT_WIDTH - 16).map((t) => ({
+          text: t,
+          size: 7.8,
+          lineStep: 11,
+          color: rgb(0.14, 0.18, 0.25),
+        })),
+        ...wrapText(font, `修正ガイド: ${issue.recommendation}`, 7.8, CONTENT_WIDTH - 16).map(
+          (t) => ({
+            text: t,
+            size: 7.8,
+            lineStep: 11,
+            color: rgb(0.08, 0.34, 0.58),
+          }),
+        ),
+      ];
 
-      const cardHeight =
-        10 +
-        titleLines.length * 12 +
-        metaLines.length * 10.5 +
-        detailLines.length * 11 +
-        recLines.length * 11 +
-        10;
+      const totalCardHeight = 16 + allLines.reduce((sum, l) => sum + l.lineStep, 0);
 
-      if (dy - cardHeight < FOOTER_SAFE_Y) {
+      // 1 ページに収まる通常のカードで、現在ページ残り高さに収まらない場合のみ改ページ
+      if (totalCardHeight <= maxSinglePageCardH && dy - totalCardHeight < FOOTER_SAFE_Y) {
         detailPage = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
         dy = drawDetailHeader(detailPage, A4_HEIGHT - MARGIN);
       }
 
-      const isErr = issue.severity === 'error';
-      const accent = isErr ? rgb(0.88, 0.16, 0.28) : rgb(0.84, 0.52, 0.04);
+      // 極長カード（1 ページ超過含む）も行単位チャンクで綺麗に複数ページへ分割描画する
+      let lineIdx = 0;
+      while (lineIdx < allLines.length) {
+        const availableH = dy - FOOTER_SAFE_Y;
+        if (availableH < 36 && dy < detailTopY) {
+          detailPage = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
+          dy = drawDetailHeader(detailPage, A4_HEIGHT - MARGIN);
+        }
 
-      detailPage.drawRectangle({
-        x: MARGIN,
-        y: dy - cardHeight,
-        width: CONTENT_WIDTH,
-        height: cardHeight,
-        color: rgb(0.99, 0.99, 1),
-        borderColor: rgb(0.84, 0.88, 0.92),
-        borderWidth: 0.6,
-      });
-      detailPage.drawRectangle({
-        x: MARGIN,
-        y: dy - cardHeight,
-        width: 3.5,
-        height: cardHeight,
-        color: accent,
-      });
+        const chunk: DetailLineItem[] = [];
+        let chunkBodyH = 0;
+        const maxBodyH = Math.max(20, dy - FOOTER_SAFE_Y - 16);
+        while (lineIdx < allLines.length) {
+          const next = allLines[lineIdx];
+          if (chunk.length > 0 && chunkBodyH + next.lineStep > maxBodyH) {
+            break;
+          }
+          chunk.push(next);
+          chunkBodyH += next.lineStep;
+          lineIdx += 1;
+        }
 
-      let ty = dy - 13;
-      for (const line of titleLines) {
-        drawSafeText(detailPage, font, line, MARGIN + 10, ty, 8.8, accent);
-        ty -= 12;
-      }
-      for (const line of metaLines) {
-        drawSafeText(detailPage, font, line, MARGIN + 10, ty, 7.6, rgb(0.36, 0.42, 0.5));
-        ty -= 10.5;
-      }
-      for (const line of detailLines) {
-        drawSafeText(detailPage, font, line, MARGIN + 10, ty, 7.8, rgb(0.14, 0.18, 0.25));
-        ty -= 11;
-      }
-      for (const line of recLines) {
-        drawSafeText(detailPage, font, line, MARGIN + 10, ty, 7.8, rgb(0.08, 0.34, 0.58));
-        ty -= 11;
-      }
+        const chunkCardH = 16 + chunkBodyH;
+        detailPage.drawRectangle({
+          x: MARGIN,
+          y: dy - chunkCardH,
+          width: CONTENT_WIDTH,
+          height: chunkCardH,
+          color: rgb(0.99, 0.99, 1),
+          borderColor: rgb(0.84, 0.88, 0.92),
+          borderWidth: 0.6,
+        });
+        detailPage.drawRectangle({
+          x: MARGIN,
+          y: dy - chunkCardH,
+          width: 3.5,
+          height: chunkCardH,
+          color: accent,
+        });
 
-      dy -= cardHeight + 8;
+        let ty = dy - 13;
+        for (const item of chunk) {
+          drawSafeText(detailPage, font, item.text, MARGIN + 10, ty, item.size, item.color);
+          ty -= item.lineStep;
+        }
+
+        dy -= chunkCardH + 8;
+        if (lineIdx < allLines.length) {
+          detailPage = pdfDoc.addPage([A4_WIDTH, A4_HEIGHT]);
+          dy = drawDetailHeader(detailPage, A4_HEIGHT - MARGIN);
+        }
+      }
     }
   }
 
   // =========================================================
-  // 4. 全ページ共通フッター（ページ番号）
+  // 4. 全ページ共通フッター（ページ番号と重ならない幅制限付き）
   // =========================================================
   const allPages = pdfDoc.getPages();
   const totalPages = allPages.length;
@@ -836,17 +1104,18 @@ export async function generateVisualPdfReport(input: VisualPdfReportInput): Prom
       thickness: 0.4,
       color: rgb(0.84, 0.88, 0.92),
     });
+    const pageLabel = `${idx + 1} / ${totalPages}`;
+    const labelW = safeTextWidth(font, pageLabel, 7.5);
+    const footerMaxW = Math.max(80, CONTENT_WIDTH - labelW - 16);
     drawSafeText(
       p,
       font,
-      `Kenpan 検版レポート — ${result.fileName}`,
+      truncateTextToWidth(font, `Kenpan 検版レポート — ${result.fileName}`, 7.5, footerMaxW),
       MARGIN,
       18,
       7.5,
       rgb(0.45, 0.5, 0.58),
     );
-    const pageLabel = `${idx + 1} / ${totalPages}`;
-    const labelW = safeTextWidth(font, pageLabel, 7.5);
     drawSafeText(
       p,
       font,

@@ -1,4 +1,5 @@
 import {
+  CheckProfile,
   DocumentInspectionResult,
   PageThumbnail,
   PlateRoleOverrides,
@@ -19,6 +20,8 @@ export interface FileQueueItem {
   lastAccessedAtMs: number;
   status: QueueItemStatus;
   result?: DocumentInspectionResult;
+  /** この結果の検査・再検査時に実際に適用されたプロファイルのスナップショット */
+  appliedProfile?: CheckProfile;
   thumbnails?: PageThumbnail[];
   error?: PreflightError;
   plateRoleOverrides: PlateRoleOverrides;
