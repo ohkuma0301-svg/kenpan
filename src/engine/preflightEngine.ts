@@ -1,24 +1,24 @@
 import mupdf, { Document as MuPdfDocument, PDFDocument, PDFPage, Rect } from 'mupdf';
 import { EskoInkEntry, extractEskoInksFromDocument } from './eskoXmp';
+import { analyzePageOverprintAndSpecialPlates } from './overprintAnalyzer';
 import { RawPlateRecord, classifyPlate, mergePlateRecord } from './plateClassifier';
 import {
   buildInspectionSummary,
   buildPlateCountIssues,
   sortPlates,
 } from './plateEvaluation';
+import { mergeRuleConfig } from './profiles';
 import { analyzePageStructure } from './structureAnalyzer';
 import {
   BoxRectPt,
   DEFAULT_MAX_TOTAL_PIXELS,
   DEFAULT_RENDER_DPI,
-  DEFAULT_RULE_CONFIG,
   DocumentInspectionResult,
   InspectionInput,
   InspectionProgress,
   PageGeometry,
   PreflightError,
   PreflightIssue,
-  PreflightRuleConfig,
   RenderPageOptions,
   RenderedPageImage,
   SizeMm,
@@ -26,6 +26,7 @@ import {
 import { validateInspectionInput } from './validation';
 
 export * from './types';
+export * from './profiles';
 export { validateFileSize, validateInspectionInput } from './validation';
 export { parseEskoInksFromXmp } from './eskoXmp';
 export { buildInspectionSummary, reapplyPlateRoles } from './plateEvaluation';
@@ -211,18 +212,6 @@ export function computePageRenderScale(
   return { effectiveDpi, scale, wasDownscaled, width, height };
 }
 
-function mergeRuleConfig(partial?: Partial<PreflightRuleConfig>): PreflightRuleConfig {
-  if (!partial) return DEFAULT_RULE_CONFIG;
-  return {
-    ...DEFAULT_RULE_CONFIG,
-    ...partial,
-    keywordRules: {
-      ...DEFAULT_RULE_CONFIG.keywordRules,
-      ...(partial.keywordRules ?? {}),
-    },
-  };
-}
-
 /**
  * 検版エンジン主シーム: PDF / PDF 互換 .ai を検証・解析し、寸法・版分類・プリフライト指摘・サマリーを返す。
  */
@@ -295,6 +284,22 @@ export async function inspectDocument(
         classifyPlate(raw, eskoInkMap, ruleConfig.keywordRules, manualOverrides),
       ),
     );
+
+    // 版分類が確定したうえで、抜き型・白版・オーバープリント・リッチブラックを全ページ解析する
+    for (let i = 0; i < pageCount; i += 1) {
+      const page = pdfDoc.loadPage(i);
+      try {
+        const opIssues = analyzePageOverprintAndSpecialPlates(
+          page,
+          pages[i],
+          classifiedPlates,
+          ruleConfig,
+        );
+        allIssues.push(...opIssues);
+      } finally {
+        page.destroy();
+      }
+    }
 
     const plateIssues = buildPlateCountIssues(classifiedPlates, pageCount, ruleConfig);
     const issues = [...allIssues, ...plateIssues];

@@ -3,7 +3,9 @@ import {
   InspectionProgress,
   PageSeparationData,
   PlateInfo,
+  PlateRoleOverrides,
   PreflightError,
+  PreflightRuleConfig,
   RenderedPageImage,
 } from '../engine/types';
 import { validateFileSize } from '../engine/validation';
@@ -109,6 +111,7 @@ export class PreflightWorkerClient {
 
   async inspectAndRender(
     file: File,
+    ruleConfig: PreflightRuleConfig,
     onProgress?: (progress: InspectionProgress) => void,
   ): Promise<InspectAndRenderOutput> {
     validateFileSize(file.size);
@@ -120,8 +123,27 @@ export class PreflightWorkerClient {
         buffer,
         declaredSizeBytes: file.size,
         pageIndex: 0,
+        ruleConfig,
       },
       [buffer],
+      onProgress,
+    );
+  }
+
+  reInspect(
+    pageIndex: number,
+    ruleConfig: PreflightRuleConfig,
+    plateRoleOverrides: PlateRoleOverrides,
+    onProgress?: (progress: InspectionProgress) => void,
+  ): Promise<InspectAndRenderOutput> {
+    return this.sendRequest<InspectAndRenderOutput>(
+      {
+        type: 're-inspect',
+        pageIndex,
+        ruleConfig,
+        plateRoleOverrides,
+      },
+      [],
       onProgress,
     );
   }

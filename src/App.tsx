@@ -2,24 +2,41 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HeaderBar } from './components/HeaderBar';
 import { LeftSidebar } from './components/LeftSidebar';
 import { PreviewCanvas } from './components/PreviewCanvas';
+import { ProfileManagerModal } from './components/ProfileManagerModal';
 import { RightInspector, TextUnitMode } from './components/RightInspector';
-import { reapplyPlateRoles } from './engine/plateEvaluation';
+import { BUILT_IN_PROFILES } from './engine/profiles';
 import {
+  CheckProfile,
   DocumentInspectionResult,
   InspectionProgress,
   PageSeparationData,
   PlateRole,
+  PlateRoleOverrides,
   PreflightError,
   PreflightIssue,
   RenderedPageImage,
   WhiteDisplayMode,
 } from './engine/types';
+import {
+  deleteCustomProfile,
+  loadCustomProfiles,
+  loadSavedActiveProfileId,
+  saveActiveProfileId,
+  saveCustomProfile,
+} from './storage/profileStore';
 import { PreflightWorkerClient } from './worker/preflightClient';
 
 export function App() {
   const clientRef = useRef<PreflightWorkerClient | null>(null);
 
+  const [customProfiles, setCustomProfiles] = useState<CheckProfile[]>([]);
+  const [activeProfileId, setActiveProfileId] = useState<string>(
+    () => loadSavedActiveProfileId() ?? BUILT_IN_PROFILES[0].id,
+  );
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+
   const [documentResult, setDocumentResult] = useState<DocumentInspectionResult | null>(null);
+  const [plateRoleOverrides, setPlateRoleOverrides] = useState<PlateRoleOverrides>({});
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [renderedPage, setRenderedPage] = useState<RenderedPageImage | null>(null);
   const [separations, setSeparations] = useState<PageSeparationData | null>(null);
@@ -32,6 +49,16 @@ export function App() {
   const [progress, setProgress] = useState<InspectionProgress | null>(null);
   const [error, setError] = useState<PreflightError | null>(null);
 
+  const allProfiles = useMemo(
+    () => [...BUILT_IN_PROFILES, ...customProfiles],
+    [customProfiles],
+  );
+
+  const activeProfile = useMemo(
+    () => allProfiles.find((p) => p.id === activeProfileId) ?? BUILT_IN_PROFILES[0],
+    [allProfiles, activeProfileId],
+  );
+
   useEffect(() => {
     const client = new PreflightWorkerClient();
     clientRef.current = client;
@@ -41,52 +68,167 @@ export function App() {
     };
   }, []);
 
-  const handleSelectFile = useCallback(async (file: File) => {
-    const client = clientRef.current;
-    if (!client) return;
-
-    setIsLoading(true);
-    setError(null);
-    setSelectedIssueId(null);
-    setProgress({
-      stage: 'validating',
-      message: `${file.name} を読み込んでいます...`,
-      percent: 5,
-    });
-
-    try {
-      const { result, rendered, separations: sepData } = await client.inspectAndRender(
-        file,
-        (p) => setProgress(p),
-      );
-      setDocumentResult(result);
-      setActivePageIndex(0);
-      setRenderedPage(rendered);
-      setSeparations(sepData);
-      setVisiblePlateIds(new Set(result.plates.map((p) => p.id)));
-      setWhiteDisplayMode('normal');
-    } catch (err) {
-      await client.clearDocument().catch(() => {});
-      setDocumentResult(null);
-      setRenderedPage(null);
-      setSeparations(null);
-      setVisiblePlateIds(new Set());
-      setActivePageIndex(0);
-      if (err instanceof PreflightError) {
-        setError(err);
-      } else {
-        setError(
-          new PreflightError(
-            'WORKER_ERROR',
-            'ファイルの読み込み中に予期しないエラーが発生しました。',
-            'ファイル形式とサイズをご確認のうえ、もう一度お試しください。',
-          ),
-        );
+  useEffect(() => {
+    void loadCustomProfiles().then((loaded) => {
+      setCustomProfiles(loaded);
+      const savedId = loadSavedActiveProfileId();
+      if (savedId && [...BUILT_IN_PROFILES, ...loaded].some((p) => p.id === savedId)) {
+        setActiveProfileId(savedId);
       }
-    } finally {
-      setIsLoading(false);
-      setProgress(null);
+    });
+  }, []);
+
+  const runReInspect = useCallback(
+    async (
+      profile: CheckProfile,
+      overrides: PlateRoleOverrides,
+      pageIndex: number,
+    ) => {
+      const client = clientRef.current;
+      if (!client) return;
+
+      setIsLoading(true);
+      setError(null);
+      try {
+        const { result, rendered, separations: sepData } = await client.reInspect(
+          pageIndex,
+          profile.rules,
+          overrides,
+          (p) => setProgress(p),
+        );
+        setDocumentResult(result);
+        setRenderedPage(rendered);
+        setSeparations(sepData);
+        // 既存の表示選択を極力保ちつつ新出の版も ON にする
+        setVisiblePlateIds((prev) => {
+          if (prev.size === 0) return new Set(result.plates.map((p) => p.id));
+          const validIds = new Set(result.plates.map((p) => p.id));
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (validIds.has(id)) next.add(id);
+          }
+          if (next.size === 0) {
+            return validIds;
+          }
+          return next;
+        });
+        if (!result.plates.some((p) => p.role === 'white')) {
+          setWhiteDisplayMode('normal');
+        }
+      } catch (err) {
+        if (err instanceof PreflightError) {
+          setError(err);
+        }
+      } finally {
+        setIsLoading(false);
+        setProgress(null);
+      }
+    },
+    [],
+  );
+
+  const handleSelectFile = useCallback(
+    async (file: File) => {
+      const client = clientRef.current;
+      if (!client) return;
+
+      setIsLoading(true);
+      setError(null);
+      setSelectedIssueId(null);
+      setPlateRoleOverrides({});
+      setProgress({
+        stage: 'validating',
+        message: `${file.name} を読み込んでいます...`,
+        percent: 5,
+      });
+
+      try {
+        const { result, rendered, separations: sepData } = await client.inspectAndRender(
+          file,
+          activeProfile.rules,
+          (p) => setProgress(p),
+        );
+        setDocumentResult(result);
+        setActivePageIndex(0);
+        setRenderedPage(rendered);
+        setSeparations(sepData);
+        setVisiblePlateIds(new Set(result.plates.map((p) => p.id)));
+        setWhiteDisplayMode('normal');
+      } catch (err) {
+        await client.clearDocument().catch(() => {});
+        setDocumentResult(null);
+        setRenderedPage(null);
+        setSeparations(null);
+        setVisiblePlateIds(new Set());
+        setActivePageIndex(0);
+        if (err instanceof PreflightError) {
+          setError(err);
+        } else {
+          setError(
+            new PreflightError(
+              'WORKER_ERROR',
+              'ファイルの読み込み中に予期しないエラーが発生しました。',
+              'ファイル形式とサイズをご確認のうえ、もう一度お試しください。',
+            ),
+          );
+        }
+      } finally {
+        setIsLoading(false);
+        setProgress(null);
+      }
+    },
+    [activeProfile],
+  );
+
+  const handleSelectProfile = useCallback(
+    (profileId: string) => {
+      const target = allProfiles.find((p) => p.id === profileId);
+      if (!target) return;
+      setActiveProfileId(profileId);
+      saveActiveProfileId(profileId);
+      setSelectedIssueId(null);
+      if (documentResult) {
+        void runReInspect(target, plateRoleOverrides, activePageIndex);
+      }
+    },
+    [allProfiles, documentResult, plateRoleOverrides, activePageIndex, runReInspect],
+  );
+
+  const handleSaveCustomProfile = useCallback(
+    async (profile: CheckProfile) => {
+      await saveCustomProfile(profile);
+      setCustomProfiles((prev) => {
+        const exists = prev.some((p) => p.id === profile.id);
+        return exists ? prev.map((p) => (p.id === profile.id ? profile : p)) : [...prev, profile];
+      });
+      if (documentResult && profile.id === activeProfileId) {
+        void runReInspect(profile, plateRoleOverrides, activePageIndex);
+      }
+    },
+    [documentResult, activeProfileId, plateRoleOverrides, activePageIndex, runReInspect],
+  );
+
+  const handleDeleteCustomProfile = useCallback(
+    async (profileId: string) => {
+      await deleteCustomProfile(profileId);
+      setCustomProfiles((prev) => prev.filter((p) => p.id !== profileId));
+      if (activeProfileId === profileId) {
+        const fallback = BUILT_IN_PROFILES[0];
+        setActiveProfileId(fallback.id);
+        saveActiveProfileId(fallback.id);
+        if (documentResult) {
+          void runReInspect(fallback, plateRoleOverrides, activePageIndex);
+        }
+      }
+    },
+    [activeProfileId, documentResult, plateRoleOverrides, activePageIndex, runReInspect],
+  );
+
+  const handleImportCustomProfiles = useCallback(async (imported: CheckProfile[]) => {
+    for (const p of imported) {
+      await saveCustomProfile(p);
     }
+    setCustomProfiles((prev) => [...prev, ...imported]);
   }, []);
 
   const handleChangePage = useCallback(
@@ -123,6 +265,7 @@ export function App() {
       await client.clearDocument();
     }
     setDocumentResult(null);
+    setPlateRoleOverrides({});
     setRenderedPage(null);
     setSeparations(null);
     setVisiblePlateIds(new Set());
@@ -161,31 +304,16 @@ export function App() {
   }, [documentResult]);
 
   const handleChangePlateRole = useCallback(
-    async (plateId: string, role: PlateRole) => {
+    (plateId: string, role: PlateRole) => {
       if (!documentResult) return;
-      const updated = reapplyPlateRoles(documentResult, { [plateId]: role });
-      setDocumentResult(updated);
-
-      // 白版が 0 枚になった場合は白版強調モードを通常へ戻す
-      if (!updated.plates.some((p) => p.role === 'white')) {
-        setWhiteDisplayMode('normal');
-      }
-
-      // ノックアウト有無が役割変更で変わるため、Worker で分版チャンネルを再生成して整合性を保つ
-      const client = clientRef.current;
-      if (!client) return;
-      try {
-        const { rendered, separations: sepData } = await client.renderPage(
-          activePageIndex,
-          updated.plates,
-        );
-        setRenderedPage(rendered);
-        setSeparations(sepData);
-      } catch {
-        // 既存の分版データで表示を維持
-      }
+      const nextOverrides: PlateRoleOverrides = {
+        ...plateRoleOverrides,
+        [plateId]: role,
+      };
+      setPlateRoleOverrides(nextOverrides);
+      void runReInspect(activeProfile, nextOverrides, activePageIndex);
     },
-    [documentResult, activePageIndex],
+    [documentResult, plateRoleOverrides, activeProfile, activePageIndex, runReInspect],
   );
 
   const handleSelectIssue = useCallback(
@@ -217,8 +345,12 @@ export function App() {
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
       <HeaderBar
         document={documentResult}
+        profiles={allProfiles}
+        activeProfileId={activeProfile.id}
         isLoading={isLoading}
         textUnitMode={textUnitMode}
+        onSelectProfile={handleSelectProfile}
+        onOpenProfileManager={() => setIsProfileModalOpen(true)}
         onToggleTextUnitMode={() => setTextUnitMode((m) => (m === 'pt' ? 'pt-q' : 'pt'))}
         onSelectFile={handleSelectFile}
         onClearDocument={handleClearDocument}
@@ -261,6 +393,18 @@ export function App() {
           onSelectIssue={handleSelectIssue}
         />
       </div>
+
+      {isProfileModalOpen && (
+        <ProfileManagerModal
+          profiles={allProfiles}
+          activeProfileId={activeProfile.id}
+          onClose={() => setIsProfileModalOpen(false)}
+          onSaveCustomProfile={handleSaveCustomProfile}
+          onDeleteCustomProfile={handleDeleteCustomProfile}
+          onImportCustomProfiles={handleImportCustomProfiles}
+          onSelectActiveProfile={handleSelectProfile}
+        />
+      )}
     </div>
   );
 }

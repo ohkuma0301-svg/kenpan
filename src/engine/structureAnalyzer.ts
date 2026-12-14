@@ -8,6 +8,7 @@ import mupdf, {
   StrokeState,
   Text,
 } from 'mupdf';
+import { computeInspectionAreaPt, intersectsBox } from './inspectionArea';
 import {
   PROCESS_PLATES,
   RawPlateRecord,
@@ -17,6 +18,7 @@ import {
   mergePlateRecord,
   parseSpotNamesFromColorSpaceName,
 } from './plateClassifier';
+import { resolveRuleSeverity } from './profiles';
 import {
   BoxRectPt,
   PageGeometry,
@@ -212,6 +214,7 @@ export function analyzePageStructure(
   const plateRecords = new Map<string, RawPlateRecord>();
   const pageNumber = geometry.pageNumber;
   const mediaRect = page.getBounds('MediaBox');
+  const inspectionAreaPt = computeInspectionAreaPt(geometry, ruleConfig);
 
   let issueSeq = 1;
   const nextId = (prefix: string) => `p${pageNumber}-${prefix}-${issueSeq++}`;
@@ -240,29 +243,33 @@ export function analyzePageStructure(
 
   // 1. 塗り足し（BleedBox）チェック
   if (!geometry.hasBleedBox) {
-    issues.push({
-      id: nextId('bleed-missing'),
-      ruleId: 'bleed-missing',
-      pageNumber,
-      severity: 'warning',
-      category: 'geometry',
-      title: '塗り足し（BleedBox）が未設定です',
-      detail: `ページ ${pageNumber} に BleedBox が定義されていません（仕上がりサイズ: ${geometry.trimSizeMm.width.toFixed(1)} × ${geometry.trimSizeMm.height.toFixed(1)} mm）。`,
-      measuredValue: '未設定 (0.0 mm)',
-      thresholdValue: `${ruleConfig.minBleedMm.toFixed(1)} mm 以上`,
-      recommendation:
-        'PackEdge または Illustrator で仕上がり枠（TrimBox）の外側に基準幅以上の塗り足し（BleedBox）を設定して再書き出ししてください。',
-      bboxPt: geometry.trimBoxPt,
-    });
+    const severity = resolveRuleSeverity(ruleConfig, 'bleedMissing');
+    if (severity) {
+      issues.push({
+        id: nextId('bleed-missing'),
+        ruleId: 'bleed-missing',
+        pageNumber,
+        severity,
+        category: 'geometry',
+        title: '塗り足し（BleedBox）が未設定です',
+        detail: `ページ ${pageNumber} に BleedBox が定義されていません（仕上がりサイズ: ${geometry.trimSizeMm.width.toFixed(1)} × ${geometry.trimSizeMm.height.toFixed(1)} mm）。`,
+        measuredValue: '未設定 (0.0 mm)',
+        thresholdValue: `${ruleConfig.minBleedMm.toFixed(1)} mm 以上`,
+        recommendation:
+          'PackEdge または Illustrator で仕上がり枠（TrimBox）の外側に基準幅以上の塗り足し（BleedBox）を設定して再書き出ししてください。',
+        bboxPt: geometry.trimBoxPt,
+      });
+    }
   } else {
     const margins = geometry.bleedMarginsMm;
     const minMargin = Math.min(margins.top, margins.right, margins.bottom, margins.left);
-    if (minMargin + 0.05 < ruleConfig.minBleedMm) {
+    const severity = resolveRuleSeverity(ruleConfig, 'bleedInsufficient');
+    if (severity && minMargin + 0.05 < ruleConfig.minBleedMm) {
       issues.push({
         id: nextId('bleed-insufficient'),
         ruleId: 'bleed-insufficient',
         pageNumber,
-        severity: 'error',
+        severity,
         category: 'geometry',
         title: '塗り足し幅が基準未満です',
         detail: `上下左右の最小塗り足し幅が ${minMargin.toFixed(1)} mm です（上 ${margins.top.toFixed(1)} / 下 ${margins.bottom.toFixed(1)} / 左 ${margins.left.toFixed(1)} / 右 ${margins.right.toFixed(1)} mm）。`,
@@ -286,6 +293,19 @@ export function analyzePageStructure(
   const reportedUnoutlinedFonts = new Set<string>();
   const MAX_COLOR_ISSUES_PER_TYPE = 30;
 
+  const isDielineColorOrLayer = (cs: ColorSpace | null): boolean => {
+    const activeLayers = layerStack.filter(Boolean);
+    if (
+      activeLayers.length > 0 &&
+      matchesAnyPlateKeyword(activeLayers, ruleConfig.keywordRules.dieline)
+    ) {
+      return true;
+    }
+    if (!cs) return false;
+    const spots = parseSpotNamesFromColorSpaceName(cs.getName());
+    return spots.length > 0 && matchesAnyPlateKeyword(spots, ruleConfig.keywordRules.dieline);
+  };
+
   const inspectColorUsage = (
     cs: ColorSpace | null,
     color: number[],
@@ -294,61 +314,69 @@ export function analyzePageStructure(
   ) => {
     if (!cs) return;
 
+    const insideArea = intersectsBox(bboxPt, inspectionAreaPt);
+    const isDielineObj = isDielineColorOrLayer(cs);
+
     const csName = cs.getName();
     if (cs.isRGB() || (cs.isIndexed() && /rgb/i.test(csName))) {
-      if (reportedRgbCount.value < MAX_COLOR_ISSUES_PER_TYPE) {
-        reportedRgbCount.value += 1;
-        issues.push({
-          id: nextId('rgb'),
-          ruleId: 'rgb-color-used',
-          pageNumber,
-          severity: 'error',
-          category: 'color',
-          title: `RGB カラーが混在しています（${sourceLabel}）`,
-          detail: `${sourceLabel}に ${cs.getName()}（RGB 系）カラースペースが使用されています。`,
-          measuredValue: cs.getName(),
-          thresholdValue: 'CMYK / グレースケール / 特色のみ',
-          recommendation:
-            '印刷時の意図しない色味変化を防ぐため、オブジェクトまたは配置画像を CMYK または指定特色へ変換してください。',
-          bboxPt,
-        });
+      if (insideArea && !isDielineObj) {
+        const rgbSeverity = resolveRuleSeverity(ruleConfig, 'rgbColorUsed');
+        if (rgbSeverity && reportedRgbCount.value < MAX_COLOR_ISSUES_PER_TYPE) {
+          reportedRgbCount.value += 1;
+          issues.push({
+            id: nextId('rgb'),
+            ruleId: 'rgb-color-used',
+            pageNumber,
+            severity: rgbSeverity,
+            category: 'color',
+            title: `RGB カラーが混在しています（${sourceLabel}）`,
+            detail: `${sourceLabel}に ${cs.getName()}（RGB 系）カラースペースが使用されています。`,
+            measuredValue: cs.getName(),
+            thresholdValue: 'CMYK / グレースケール / 特色のみ',
+            recommendation:
+              '印刷時の意図しない色味変化を防ぐため、オブジェクトまたは配置画像を CMYK または指定特色へ変換してください。',
+            bboxPt,
+          });
+        }
+        recordPlate('Cyan', 'process', layerStack);
+        recordPlate('Magenta', 'process', layerStack);
+        recordPlate('Yellow', 'process', layerStack);
       }
-      // プレビュー用のプロセス版参照として登録（描画が存在するため）
-      recordPlate('Cyan', 'process', layerStack);
-      recordPlate('Magenta', 'process', layerStack);
-      recordPlate('Yellow', 'process', layerStack);
       return;
     }
 
     if (cs.isLab()) {
-      if (reportedLabCount.value < MAX_COLOR_ISSUES_PER_TYPE) {
-        reportedLabCount.value += 1;
-        issues.push({
-          id: nextId('lab'),
-          ruleId: 'lab-color-used',
-          pageNumber,
-          severity: 'error',
-          category: 'color',
-          title: `Lab カラーが混在しています（${sourceLabel}）`,
-          detail: `${sourceLabel}に ${cs.getName()}（Lab）カラースペースが使用されています。`,
-          measuredValue: cs.getName(),
-          thresholdValue: 'CMYK / グレースケール / 特色のみ',
-          recommendation:
-            '製版 RIP での色変換誤差を避けるため、CMYK または特色へ変換してください。',
-          bboxPt,
-        });
+      if (insideArea && !isDielineObj) {
+        const labSeverity = resolveRuleSeverity(ruleConfig, 'labColorUsed');
+        if (labSeverity && reportedLabCount.value < MAX_COLOR_ISSUES_PER_TYPE) {
+          reportedLabCount.value += 1;
+          issues.push({
+            id: nextId('lab'),
+            ruleId: 'lab-color-used',
+            pageNumber,
+            severity: labSeverity,
+            category: 'color',
+            title: `Lab カラーが混在しています（${sourceLabel}）`,
+            detail: `${sourceLabel}に ${cs.getName()}（Lab）カラースペースが使用されています。`,
+            measuredValue: cs.getName(),
+            thresholdValue: 'CMYK / グレースケール / 特色のみ',
+            recommendation:
+              '製版 RIP での色変換誤差を避けるため、CMYK または特色へ変換してください。',
+            bboxPt,
+          });
+        }
       }
       return;
     }
 
     if (cs.isCMYK()) {
+      if (!insideArea) return;
       if (color.length >= 4) {
         if (color[0] > 0.001) recordPlate('Cyan', 'process', layerStack);
         if (color[1] > 0.001) recordPlate('Magenta', 'process', layerStack);
         if (color[2] > 0.001) recordPlate('Yellow', 'process', layerStack);
         if (color[3] > 0.001) recordPlate('Black', 'process', layerStack);
       } else {
-        // 画像など色値配列が空の場合は CMYK 全版を利用候補とする
         for (const p of PROCESS_PLATES) {
           recordPlate(p, 'process', layerStack);
         }
@@ -357,6 +385,7 @@ export function analyzePageStructure(
     }
 
     if (cs.isGray()) {
+      if (!insideArea) return;
       if (color.length === 0 || color[0] < 0.999) {
         recordPlate('Black', 'process', layerStack);
       }
@@ -365,6 +394,8 @@ export function analyzePageStructure(
 
     const spotNames = parseSpotNamesFromColorSpaceName(cs.getName());
     if (spotNames.length > 0) {
+      // 抜き型特色は TrimBox 外へはみ出す場合でも版一覧へ登録する
+      if (!insideArea && !isDielineObj) return;
       spotNames.forEach((spotName, idx) => {
         const tint = color.length > idx ? color[idx] : 1;
         if (tint <= 0.001) return;
@@ -386,6 +417,10 @@ export function analyzePageStructure(
   ) => {
     const rawBounds = text.getBounds(stroke ?? (null as unknown as StrokeState), ctm);
     const bboxPt = normalizeRect(rawBounds, mediaRect);
+    // トンボ・アートボード外の版情報メモや抜き型レイヤー文字は絵柄文字チェックから除外
+    if (!intersectsBox(bboxPt, inspectionAreaPt) || isDielineColorOrLayer(cs)) {
+      return;
+    }
     inspectColorUsage(cs, color, bboxPt, 'テキスト');
 
     const isReverse = isWhiteOrReverseColor(cs, color, ruleConfig.keywordRules.white);
@@ -404,13 +439,14 @@ export function analyzePageStructure(
         const scaleY = Math.hypot(combined[2], combined[3]);
         const fontSizePt = Math.min(scaleX, scaleY);
 
-        if (!reportedUnoutlinedFonts.has(cleanFontName)) {
+        const fontSeveritySetting = resolveRuleSeverity(ruleConfig, 'fontNotOutlined');
+        if (fontSeveritySetting && !reportedUnoutlinedFonts.has(cleanFontName)) {
           reportedUnoutlinedFonts.add(cleanFontName);
           issues.push({
             id: nextId('font-not-outlined'),
             ruleId: 'font-not-outlined',
             pageNumber,
-            severity: embedded ? 'warning' : 'error',
+            severity: embedded ? fontSeveritySetting : 'error',
             category: 'font',
             title: `未アウトライン文字が残っています（${cleanFontName}）`,
             detail: `フォント「${cleanFontName}」（埋め込み: ${embedded ? 'あり' : 'なし'}、サイズ約 ${fontSizePt.toFixed(1)} pt）がアウトライン化されていません。`,
@@ -425,12 +461,14 @@ export function analyzePageStructure(
         }
 
         if (fontSizePt > 0.1) {
-          if (isReverse && fontSizePt < ruleConfig.minReverseTextPt) {
+          const revSeverity = resolveRuleSeverity(ruleConfig, 'reverseTextTooSmall');
+          const txtSeverity = resolveRuleSeverity(ruleConfig, 'textTooSmall');
+          if (isReverse && revSeverity && fontSizePt < ruleConfig.minReverseTextPt) {
             issues.push({
               id: nextId('reverse-text-small'),
               ruleId: 'reverse-text-too-small',
               pageNumber,
-              severity: 'error',
+              severity: revSeverity,
               category: 'font',
               title: `白抜き文字サイズが基準未満です（${fontSizePt.toFixed(1)} pt）`,
               detail: `フォント「${cleanFontName}」の白抜き文字が ${fontSizePt.toFixed(1)} pt です。印刷時のインキ太りによる文字潰れリスクがあります。`,
@@ -441,12 +479,12 @@ export function analyzePageStructure(
               recommendation: `白抜き文字は ${ruleConfig.minReverseTextPt.toFixed(1)} pt 以上へ拡大するか、背景の掛け合わせ版数を減らしてください。`,
               bboxPt,
             });
-          } else if (!isReverse && fontSizePt < ruleConfig.minTextPt) {
+          } else if (!isReverse && txtSeverity && fontSizePt < ruleConfig.minTextPt) {
             issues.push({
               id: nextId('text-small'),
               ruleId: 'text-too-small',
               pageNumber,
-              severity: 'error',
+              severity: txtSeverity,
               category: 'font',
               title: `文字サイズが基準未満です（${fontSizePt.toFixed(1)} pt）`,
               detail: `フォント「${cleanFontName}」の文字サイズが ${fontSizePt.toFixed(1)} pt です。かすれ・判読不良のリスクがあります。`,
@@ -490,6 +528,7 @@ export function analyzePageStructure(
     },
     fillImage(image, ctm) {
       const bboxPt = transformUnitSquareBounds(ctm, mediaRect);
+      if (!intersectsBox(bboxPt, inspectionAreaPt)) return;
       const imgW = image.getWidth();
       const imgH = image.getHeight();
       const placedWidthPt = Math.hypot(ctm[0], ctm[1]);
@@ -500,12 +539,13 @@ export function analyzePageStructure(
         const dpiY = imgH / (placedHeightPt / 72);
         const effectiveDpi = Math.round(Math.min(dpiX, dpiY));
 
-        if (effectiveDpi < ruleConfig.minImageDpi) {
+        const dpiSeverity = resolveRuleSeverity(ruleConfig, 'imageLowDpi');
+        if (dpiSeverity && effectiveDpi < ruleConfig.minImageDpi) {
           issues.push({
             id: nextId('image-dpi'),
             ruleId: 'image-low-dpi',
             pageNumber,
-            severity: 'error',
+            severity: dpiSeverity,
             category: 'image',
             title: `配置画像の実効解像度が不足しています（${effectiveDpi} dpi）`,
             detail: `画像（${imgW} × ${imgH} px）の実効解像度が ${effectiveDpi} dpi（横 ${Math.round(dpiX)} / 縦 ${Math.round(dpiY)} dpi）です。`,

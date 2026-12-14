@@ -1,4 +1,5 @@
 import { PROCESS_PLATES, isPrintablePlateRole } from './plateClassifier';
+import { resolveRuleSeverity } from './profiles';
 import {
   DocumentInspectionResult,
   InspectionSummary,
@@ -40,6 +41,9 @@ export function buildPlateCountIssues(
   pageCount: number,
   ruleConfig: PreflightRuleConfig,
 ): PreflightIssue[] {
+  const severity = resolveRuleSeverity(ruleConfig, 'plateCountExceeded');
+  if (!severity) return [];
+
   const issues: PreflightIssue[] = [];
   for (let pageNumber = 1; pageNumber <= pageCount; pageNumber += 1) {
     const pagePrintablePlates = plates.filter(
@@ -51,7 +55,7 @@ export function buildPlateCountIssues(
         id: `p${pageNumber}-plate-count-exceeded`,
         ruleId: 'plate-count-exceeded',
         pageNumber,
-        severity: 'error',
+        severity,
         category: 'plate',
         title: `使用版数が上限を超えています（${pagePrintablePlates.length} 版）`,
         detail: `ページ ${pageNumber} の印刷対象版が合計 ${pagePrintablePlates.length} 版あります（上限 ${ruleConfig.maxPlateCount} 版）: ${names}`,
@@ -94,6 +98,11 @@ const CHECK_CATEGORY_OK_META: Array<{
     category: 'plate',
     title: '使用版数 OK',
     detail: 'すべてのページで印刷対象版数が上限以内に収まっています。',
+  },
+  {
+    category: 'overprint',
+    title: '抜き型・白版・オーバープリント OK',
+    detail: '抜き型・白版・スミ 100%・リッチブラックに関する設定不備は検出されませんでした。',
   },
 ];
 

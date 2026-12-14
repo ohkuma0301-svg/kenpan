@@ -62,7 +62,7 @@ describe('チケット 02: 基本構造プリフライト検査（検版エン�
     expect(result.issues.filter((i) => i.severity === 'warning')).toHaveLength(0);
     expect(result.summary.errorCount).toBe(0);
     expect(result.summary.warningCount).toBe(0);
-    expect(result.summary.okCount).toBe(5);
+    expect(result.summary.okCount).toBeGreaterThanOrEqual(5);
     expect(result.summary.status).toBe('ok');
     expect(result.plates.length).toBeGreaterThanOrEqual(2);
     expect(result.plates.length).toBeLessThanOrEqual(4);

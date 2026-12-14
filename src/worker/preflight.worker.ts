@@ -13,6 +13,8 @@ import {
 import { WorkerRequest, WorkerResponse } from './protocol';
 
 let cachedBytes: Uint8Array | null = null;
+let cachedFileName = '';
+let cachedDeclaredSize = 0;
 
 function postResponse(message: WorkerResponse, transfer: Transferable[] = []): void {
   self.postMessage(message, transfer);
@@ -76,6 +78,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   try {
     if (req.type === 'clear-document') {
       cachedBytes = null;
+      cachedFileName = '';
+      cachedDeclaredSize = 0;
       postResponse({ id: req.id, type: 'cleared' });
       return;
     }
@@ -83,12 +87,15 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'inspect-and-render') {
       const bytes = new Uint8Array(req.buffer);
       cachedBytes = bytes;
+      cachedFileName = req.fileName;
+      cachedDeclaredSize = req.declaredSizeBytes;
 
       const result = await inspectDocument(
         {
           fileName: req.fileName,
           bytes,
           declaredSizeBytes: req.declaredSizeBytes,
+          ruleConfig: req.ruleConfig,
         },
         (progress) => {
           postResponse({ id: req.id, type: 'progress', progress });
@@ -108,6 +115,39 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const { rendered, separations, transfers } = await renderPageBundle(
         bytes,
         req.pageIndex,
+        result.plates,
+      );
+
+      postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
+      return;
+    }
+
+    if (req.type === 're-inspect') {
+      if (!cachedBytes) {
+        throw new PreflightError(
+          'NO_DOCUMENT_LOADED',
+          '現在読み込まれているドキュメントがありません。',
+          'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
+        );
+      }
+
+      const result = await inspectDocument(
+        {
+          fileName: cachedFileName,
+          bytes: cachedBytes,
+          declaredSizeBytes: cachedDeclaredSize,
+          ruleConfig: req.ruleConfig,
+          plateRoleOverrides: req.plateRoleOverrides,
+        },
+        (progress) => {
+          postResponse({ id: req.id, type: 'progress', progress });
+        },
+      );
+
+      const safePageIndex = Math.max(0, Math.min(req.pageIndex, result.pageCount - 1));
+      const { rendered, separations, transfers } = await renderPageBundle(
+        cachedBytes,
+        safePageIndex,
         result.plates,
       );
 
@@ -145,6 +185,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   } catch (err) {
     if (req.type === 'inspect-and-render') {
       cachedBytes = null;
+      cachedFileName = '';
+      cachedDeclaredSize = 0;
     }
     postResponse(serializeError(req.id, err));
   }

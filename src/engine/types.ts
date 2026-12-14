@@ -58,13 +58,83 @@ export interface PlateKeywordRules {
   varnish: string[];
 }
 
+export type PrintMethod = 'gravure' | 'flexo-film' | 'flexo-corrugated' | 'offset';
+
+export type RuleSeveritySetting = 'error' | 'warning' | 'off';
+
+export interface RuleSeverityMap {
+  bleedMissing: RuleSeveritySetting;
+  bleedInsufficient: RuleSeveritySetting;
+  fontNotOutlined: RuleSeveritySetting;
+  textTooSmall: RuleSeveritySetting;
+  reverseTextTooSmall: RuleSeveritySetting;
+  imageLowDpi: RuleSeveritySetting;
+  rgbColorUsed: RuleSeveritySetting;
+  labColorUsed: RuleSeveritySetting;
+  plateCountExceeded: RuleSeveritySetting;
+  dielineNotSpot: RuleSeveritySetting;
+  dielineOverprintOff: RuleSeveritySetting;
+  whiteKnockoutRisk: RuleSeveritySetting;
+  blackOverprintOff: RuleSeveritySetting;
+  richBlackSmallObject: RuleSeveritySetting;
+  hairlineStroke: RuleSeveritySetting;
+  tacExceeded: RuleSeveritySetting;
+  highlightDotTooLow: RuleSeveritySetting;
+  shadowDotTooHigh: RuleSeveritySetting;
+}
+
+export const DEFAULT_RULE_SEVERITIES: RuleSeverityMap = {
+  bleedMissing: 'warning',
+  bleedInsufficient: 'error',
+  fontNotOutlined: 'warning',
+  textTooSmall: 'error',
+  reverseTextTooSmall: 'error',
+  imageLowDpi: 'error',
+  rgbColorUsed: 'error',
+  labColorUsed: 'error',
+  plateCountExceeded: 'error',
+  dielineNotSpot: 'error',
+  dielineOverprintOff: 'error',
+  whiteKnockoutRisk: 'warning',
+  blackOverprintOff: 'warning',
+  richBlackSmallObject: 'error',
+  hairlineStroke: 'error',
+  tacExceeded: 'error',
+  highlightDotTooLow: 'warning',
+  shadowDotTooHigh: 'warning',
+};
+
 export interface PreflightRuleConfig {
   minBleedMm: number;
   minImageDpi: number;
   minTextPt: number;
   minReverseTextPt: number;
+  minLineWidthMm: number;
+  minReverseLineWidthMm: number;
+  minHighlightDotPercent: number;
+  maxShadowDotPercent: number;
+  maxTacPercent: number;
   maxPlateCount: number;
+  richBlackTextMaxPt: number;
+  richBlackLineMaxMm: number;
+  blackOverprintMaxPt: number;
+  severities: RuleSeverityMap;
   keywordRules: PlateKeywordRules;
+}
+
+export interface CheckProfile {
+  id: string;
+  name: string;
+  description: string;
+  printMethod: PrintMethod;
+  isBuiltIn: boolean;
+  updatedAt: string;
+  rules: PreflightRuleConfig;
+}
+
+export interface ProfileImportResult {
+  imported: CheckProfile[];
+  renamed: Array<{ original: string; renamed: string }>;
 }
 
 export const DEFAULT_PLATE_KEYWORD_RULES: PlateKeywordRules = {
@@ -92,13 +162,22 @@ export const DEFAULT_RULE_CONFIG: PreflightRuleConfig = {
   minImageDpi: 300,
   minTextPt: 5.5,
   minReverseTextPt: 6.5,
+  minLineWidthMm: 0.15,
+  minReverseLineWidthMm: 0.25,
+  minHighlightDotPercent: 3,
+  maxShadowDotPercent: 95,
+  maxTacPercent: 300,
   maxPlateCount: 8,
+  richBlackTextMaxPt: 10.0,
+  richBlackLineMaxMm: 0.3,
+  blackOverprintMaxPt: 14.0,
+  severities: DEFAULT_RULE_SEVERITIES,
   keywordRules: DEFAULT_PLATE_KEYWORD_RULES,
 };
 
 export type IssueSeverity = 'error' | 'warning' | 'info';
 
-export type IssueCategory = 'geometry' | 'font' | 'image' | 'color' | 'plate';
+export type IssueCategory = 'geometry' | 'font' | 'image' | 'color' | 'plate' | 'overprint';
 
 export type PreflightRuleId =
   | 'bleed-missing'
@@ -109,7 +188,12 @@ export type PreflightRuleId =
   | 'image-low-dpi'
   | 'rgb-color-used'
   | 'lab-color-used'
-  | 'plate-count-exceeded';
+  | 'plate-count-exceeded'
+  | 'dieline-not-spot'
+  | 'dieline-overprint-off'
+  | 'white-knockout-risk'
+  | 'black-overprint-off'
+  | 'rich-black-small-object';
 
 export interface PreflightIssue {
   id: string;

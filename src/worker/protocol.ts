@@ -3,7 +3,9 @@ import {
   InspectionProgress,
   PageSeparationData,
   PlateInfo,
+  PlateRoleOverrides,
   PreflightErrorCode,
+  PreflightRuleConfig,
   RenderedPageImage,
 } from '../engine/types';
 
@@ -15,6 +17,14 @@ export type WorkerRequest =
       buffer: ArrayBuffer;
       declaredSizeBytes: number;
       pageIndex: number;
+      ruleConfig: PreflightRuleConfig;
+    }
+  | {
+      id: number;
+      type: 're-inspect';
+      pageIndex: number;
+      ruleConfig: PreflightRuleConfig;
+      plateRoleOverrides: PlateRoleOverrides;
     }
   | {
       id: number;
