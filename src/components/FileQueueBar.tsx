@@ -41,9 +41,8 @@ export function FileQueueBar({
             >
               <button
                 type="button"
-                disabled={isBusy && !isActive && item.status === 'queued'}
                 onClick={() => onSelectQueueItem(item.id)}
-                className="flex cursor-pointer items-center gap-1.5 text-left disabled:cursor-not-allowed"
+                className="flex cursor-pointer items-center gap-1.5 text-left"
                 title={item.fileName}
               >
                 {item.status === 'inspecting' ? (
@@ -86,7 +85,7 @@ export function FileQueueBar({
 
               <button
                 type="button"
-                disabled={item.status === 'inspecting'}
+                disabled={isBusy || item.status === 'inspecting'}
                 onClick={() => onRemoveQueueItem(item.id)}
                 className="cursor-pointer rounded p-0.5 text-slate-500 transition hover:bg-slate-700 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-30"
                 title="このファイルをキューとメモリから破棄"

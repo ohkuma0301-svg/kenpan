@@ -24,8 +24,9 @@ let zxingInitialized: Promise<void> | null = null;
 
 /**
  * zxing-wasm リーダーモジュールを完全オフライン（CDN 通信ゼロ）で初期化する。
- * - Node.js（Vitest 等）: node_modules 内のローカル .wasm をバイナリ読み込み
- * - ブラウザ / Web Worker: Vite がバンドルした同一オリジン URL を locateFile で返却
+ * - Node.js（Vitest 等）: createRequire によりローカル .wasm パスを解決してバイナリ読み込み
+ * - ブラウザ / Web Worker: Vite がバンドルした同一オリジン URL を絶対 URL 解決して返却
+ * 初期化失敗時はキャッシュをクリアし、後続呼び出しでリトライ可能にする。
  */
 async function ensureZxingReaderReady(): Promise<void> {
   if (zxingInitialized) return zxingInitialized;
@@ -40,18 +41,15 @@ async function ensureZxingReaderReady(): Promise<void> {
 
     if (isNode) {
       const fsMod = 'node:fs';
-      const pathMod = 'node:path';
+      const moduleMod = 'node:module';
       const fs = (await import(/* @vite-ignore */ fsMod)) as {
         readFileSync: (filePath: string) => Uint8Array;
       };
-      const path = (await import(/* @vite-ignore */ pathMod)) as {
-        resolve: (...segments: string[]) => string;
+      const nodeModule = (await import(/* @vite-ignore */ moduleMod)) as {
+        createRequire: (url: string) => { resolve: (id: string) => string };
       };
-      const cwd = maybeNodeProcess?.cwd?.() ?? '.';
-      const wasmPath = path.resolve(
-        cwd,
-        'node_modules/zxing-wasm/dist/reader/zxing_reader.wasm',
-      );
+      const req = nodeModule.createRequire(import.meta.url);
+      const wasmPath = req.resolve('zxing-wasm/reader/zxing_reader.wasm');
       const buf = fs.readFileSync(wasmPath);
       const wasmBinary = new Uint8Array(buf).buffer;
       prepareZXingModule({
@@ -59,21 +57,35 @@ async function ensureZxingReaderReady(): Promise<void> {
         fireImmediately: false,
       });
     } else {
+      const resolvedWasmUrl = (() => {
+        try {
+          if (typeof self !== 'undefined' && self.location?.href) {
+            return new URL(zxingReaderWasmUrl, self.location.href).href;
+          }
+        } catch {
+          // fallback to raw asset URL
+        }
+        return zxingReaderWasmUrl;
+      })();
       prepareZXingModule({
         overrides: {
           locateFile: (fileName: string) =>
-            fileName.endsWith('.wasm') ? zxingReaderWasmUrl : fileName,
+            fileName.endsWith('.wasm') ? resolvedWasmUrl : fileName,
         },
         fireImmediately: false,
       });
     }
-  })();
+  })().catch((err) => {
+    zxingInitialized = null;
+    throw err;
+  });
 
   return zxingInitialized;
 }
 
 const EAN13_STD_WIDTH_MM = 95 * 0.33; // 31.35 mm（バー部のみ）
 const EAN8_STD_WIDTH_MM = 67 * 0.33; // 22.11 mm（バー部のみ）
+const QUIET_ZONE_RASTER_TOLERANCE_MM = 0.35;
 
 function normalizeBarcodeFormat(rawFormat: string): BarcodeFormatType | null {
   switch (rawFormat) {
@@ -132,11 +144,12 @@ export function verifyBarcodeCheckDigit(
   }
   if (format === 'ITF') {
     if (!zxingValid) return false;
-    // 物流標準の ITF-14（14 桁）および GTIN 系 16/18 桁はモジュラス 10 ウェイト 3:1 で厳格検証
+    // 物流標準の ITF-14（14 桁）および GTIN 系 16/18 桁のみモジュラス 10 ウェイト 3:1 で厳格検証
+    // それ以外の任意偶数桁 ITF は規格上の固定チェックディジットがないため null（対象外）とする
     if (clean.length === 14 || clean.length === 16 || clean.length === 18) {
       return verifyMod10Weight3CheckDigit(clean);
     }
-    return true;
+    return null;
   }
   // Code128 / QRCode は ZXing の内部チェックサム・誤り訂正結果を反映
   return zxingValid ? null : false;
@@ -148,16 +161,13 @@ interface ArtworkSepEntry {
 }
 
 /**
- * 絵柄版（白版・抜き型・ニス除外）のみからバーコード読取用の高コントラスト RGBA 画像と
- * 絵柄最大インキマップ（0..255）を生成する。
- * 単純合算ではなく最大値を使うことで、4 色リッチブラックのアンチエイリアス縁が膨張して白スペースが潰れるのを防ぐ。
+ * 絵柄版（白版・抜き型・ニス除外）のピクセルごと最大インキ濃度マップ（0..255）を生成する。
  */
-function buildArtworkScanImage(
+function buildArtworkMaxInk(
   sepData: PageSeparationData,
   artworkEntries: ArtworkSepEntry[],
-): { rgba: Uint8ClampedArray; maxInk: Uint8Array } {
+): Uint8Array {
   const pixelCount = sepData.width * sepData.height;
-  const rgba = new Uint8ClampedArray(pixelCount * 4);
   const maxInk = new Uint8Array(pixelCount);
 
   for (let i = 0; i < pixelCount; i += 1) {
@@ -167,15 +177,25 @@ function buildArtworkScanImage(
       if (v > peak) peak = v;
     }
     maxInk[i] = peak;
-    const lum = 255 - peak;
+  }
+
+  return maxInk;
+}
+
+/**
+ * highResScanSurface が省略された場合のみ、maxInk からバーコード読取用 RGBA 画像を生成する。
+ */
+function buildScanRgbaFromMaxInk(maxInk: Uint8Array): Uint8ClampedArray {
+  const rgba = new Uint8ClampedArray(maxInk.length * 4);
+  for (let i = 0; i < maxInk.length; i += 1) {
+    const lum = 255 - maxInk[i];
     const dst = i * 4;
     rgba[dst] = lum;
     rgba[dst + 1] = lum;
     rgba[dst + 2] = lum;
     rgba[dst + 3] = 255;
   }
-
-  return { rgba, maxInk };
+  return rgba;
 }
 
 function dist2D(ax: number, ay: number, bx: number, by: number): number {
@@ -187,32 +207,38 @@ function dist2D(ax: number, ay: number, bx: number, by: number): number {
  */
 function analyzeBarcodePlateUsage(
   sepData: PageSeparationData,
-  combinedInk: Uint8Array,
+  maxInk: Uint8Array,
   artworkEntries: ArtworkSepEntry[],
   x0Px: number,
   y0Px: number,
   x1Px: number,
   y1Px: number,
 ): BarcodePlateUsage[] {
-  const minX = Math.max(0, Math.floor(x0Px) + 1);
-  const maxX = Math.min(sepData.width - 1, Math.ceil(x1Px) - 1);
-  const minY = Math.max(0, Math.floor(y0Px) + 1);
-  const maxY = Math.min(sepData.height - 1, Math.ceil(y1Px) - 1);
+  const rawMinX = Math.max(0, Math.floor(x0Px));
+  const rawMaxX = Math.min(sepData.width - 1, Math.ceil(x1Px));
+  const rawMinY = Math.max(0, Math.floor(y0Px));
+  const rawMaxY = Math.min(sepData.height - 1, Math.ceil(y1Px));
 
-  if (maxX <= minX || maxY <= minY) return [];
+  // 幅・高さが十分にある場合のみ端 1px のアンチエイリアスを除外し、極細ライン領域でも見逃さない
+  const minX = rawMaxX - rawMinX >= 4 ? rawMinX + 1 : rawMinX;
+  const maxX = rawMaxX - rawMinX >= 4 ? rawMaxX - 1 : rawMaxX;
+  const minY = rawMaxY - rawMinY >= 4 ? rawMinY + 1 : rawMinY;
+  const maxY = rawMaxY - rawMinY >= 4 ? rawMaxY - 1 : rawMaxY;
+
+  if (maxX < minX || maxY < minY) return [];
 
   const chCount = artworkEntries.length;
   const sums = new Float64Array(chCount);
   const maxVals = new Uint8Array(chCount);
   let darkPixels = 0;
 
-  // バー部ピクセル（絵柄合算インキ >= 30%）のみ対象に各版インキを集計
-  const DARK_THRESHOLD = Math.round(0.3 * 255);
+  // バー中心部ピクセル（絵柄最大インキ >= 35%）を対象に各版インキを集計
+  const DARK_THRESHOLD = Math.round(0.35 * 255);
   for (let y = minY; y <= maxY; y += 1) {
     const rowOff = y * sepData.width;
     for (let x = minX; x <= maxX; x += 1) {
       const idx = rowOff + x;
-      if (combinedInk[idx] < DARK_THRESHOLD) continue;
+      if (maxInk[idx] < DARK_THRESHOLD) continue;
       darkPixels += 1;
       for (let c = 0; c < chCount; c += 1) {
         const v = artworkEntries[c].channel.data[idx];
@@ -228,8 +254,8 @@ function analyzeBarcodePlateUsage(
   for (let c = 0; c < chCount; c += 1) {
     const avgPercent = (sums[c] / darkPixels / 255) * 100;
     const maxPercent = (maxVals[c] / 255) * 100;
-    // バー部平均 10% 以上（アンチエイリアスによる僅かな滲みは無視）で使用版とみなす
-    if (avgPercent >= 10 && maxPercent >= 15) {
+    // 軽微な色変換残り（CMY 6〜9% 混入）も含めて複数版掛け合わせを検出
+    if (avgPercent >= 6 && maxPercent >= 10) {
       used.push({
         plateId: artworkEntries[c].plate.id,
         plateName: artworkEntries[c].plate.name,
@@ -244,23 +270,29 @@ function analyzeBarcodePlateUsage(
 
 /**
  * 1 次元バーコードの左右方向クワイエットゾーン（絵柄までの最短距離 mm）を計測する。
+ * バー端のアンチエイリアス 1px のみ飛ばし、直近の細線枠・罫線を確実に検出する。
  */
 function measureLinearQuietZonesMm(
-  sepData: PageSeparationData,
-  combinedInk: Uint8Array,
+  width: number,
+  height: number,
+  sampleDarknessAt: (x: number, y: number) => number,
   pos: ReadResult['position'],
   pxToMm: number,
-): { leftMm: number; rightMm: number } {
+): { leftMm: number; rightMm: number } | null {
+  if (!Number.isFinite(pxToMm) || pxToMm <= 0) return null;
+
   const tl = pos.topLeft;
   const tr = pos.topRight;
   const bl = pos.bottomLeft;
   const br = pos.bottomRight;
 
-  const topLen = Math.max(1, dist2D(tl.x, tl.y, tr.x, tr.y));
+  const topLen = dist2D(tl.x, tl.y, tr.x, tr.y);
+  if (!Number.isFinite(topLen) || topLen < 1) return null;
+
   const ux = (tr.x - tl.x) / topLen;
   const uy = (tr.y - tl.y) / topLen;
 
-  const maxScanPx = Math.ceil(12 / pxToMm);
+  const maxScanPx = Math.min(2000, Math.ceil(12 / pxToMm));
   const INK_OBSTACLE_THRESHOLD = Math.round(0.12 * 255); // 12% 以上を絵柄とみなす
   const SAMPLE_STEPS = 7;
 
@@ -274,32 +306,24 @@ function measureLinearQuietZonesMm(
   ): number => {
     let minClearPx = maxScanPx;
 
-    // まずバーの端ピクセルを抜け出すため 1.5px 外側から計測開始
     for (let s = 0; s < SAMPLE_STEPS; s += 1) {
-      // バー高さの中央 50%（0.25〜0.75）のみ走査し、HRI 数字や上下ガード突出の誤検知を避ける
+      // バー高さの中央 50%（0.25〜0.75）を走査し、HRI 数字や上下ガード突出を避ける
       const t = 0.25 + (0.5 * s) / (SAMPLE_STEPS - 1);
       const baseX = edgeStartX + (edgeEndX - edgeStartX) * t;
       const baseY = edgeStartY + (edgeEndY - edgeStartY) * t;
 
-      // 最初の 1〜2px はバー本体のアンチエイリアスの可能性があるため、一度白地へ出てから距離を測る
-      let startOffset = 1;
-      while (startOffset <= 3) {
-        const sx = Math.round(baseX + dirX * startOffset);
-        const sy = Math.round(baseY + dirY * startOffset);
-        if (sx < 0 || sx >= sepData.width || sy < 0 || sy >= sepData.height) break;
-        if (combinedInk[sy * sepData.width + sx] < INK_OBSTACLE_THRESHOLD) break;
-        startOffset += 1;
-      }
-
+      // バー外縁のアンチエイリアス 1px のみ超えた地点（offset = 1.5px）から計測開始。
+      // 密着した細線枠（0.2mm 等）を飛び越さないよう多段階スキップは行わない。
+      const startOffset = 1.5;
       let clearPx = maxScanPx;
       for (let d = 0; d < maxScanPx; d += 1) {
         const sx = Math.round(baseX + dirX * (startOffset + d));
         const sy = Math.round(baseY + dirY * (startOffset + d));
-        if (sx < 0 || sx >= sepData.width || sy < 0 || sy >= sepData.height) {
+        if (sx < 0 || sx >= width || sy < 0 || sy >= height) {
           clearPx = d;
           break;
         }
-        if (combinedInk[sy * sepData.width + sx] >= INK_OBSTACLE_THRESHOLD) {
+        if (sampleDarknessAt(sx, sy) >= INK_OBSTACLE_THRESHOLD) {
           clearPx = d;
           break;
         }
@@ -339,6 +363,15 @@ export async function analyzePageBarcodes(
   ruleConfig: PreflightRuleConfig,
   highResScanSurface?: BarcodeScanSurface,
 ): Promise<{ barcodes: DetectedBarcode[]; issues: PreflightIssue[] }> {
+  if (
+    sepData.width <= 0 ||
+    sepData.height <= 0 ||
+    !Number.isFinite(sepData.effectiveDpi) ||
+    sepData.effectiveDpi <= 0
+  ) {
+    return { barcodes: [], issues: [] };
+  }
+
   const plateMap = new Map(plates.map((p) => [p.id, p]));
   const artworkEntries: ArtworkSepEntry[] = [];
   for (const ch of sepData.channels) {
@@ -354,11 +387,18 @@ export async function analyzePageBarcodes(
 
   await ensureZxingReaderReady();
 
-  const { rgba: sepRgba, maxInk } = buildArtworkScanImage(sepData, artworkEntries);
-  const scanWidth = highResScanSurface?.width ?? sepData.width;
-  const scanHeight = highResScanSurface?.height ?? sepData.height;
-  const scanDpi = highResScanSurface?.effectiveDpi ?? sepData.effectiveDpi;
-  const scanRgba = highResScanSurface?.rgba ?? sepRgba;
+  const maxInk = buildArtworkMaxInk(sepData, artworkEntries);
+  const useHighRes =
+    Boolean(highResScanSurface) &&
+    highResScanSurface!.width > 0 &&
+    highResScanSurface!.height > 0 &&
+    Number.isFinite(highResScanSurface!.effectiveDpi) &&
+    highResScanSurface!.effectiveDpi > 0;
+
+  const scanWidth = useHighRes ? highResScanSurface!.width : sepData.width;
+  const scanHeight = useHighRes ? highResScanSurface!.height : sepData.height;
+  const scanDpi = useHighRes ? highResScanSurface!.effectiveDpi : sepData.effectiveDpi;
+  const scanRgba = useHighRes ? highResScanSurface!.rgba : buildScanRgbaFromMaxInk(maxInk);
 
   const imageDataLike = {
     data: scanRgba,
@@ -380,8 +420,14 @@ export async function analyzePageBarcodes(
   const scanPxToPt = 72 / scanDpi;
   const scanPxToMm = 25.4 / scanDpi;
   const sepPxPerScanPx = sepData.effectiveDpi / scanDpi;
-  const sepPxToMm = 25.4 / sepData.effectiveDpi;
   const pageNum = geometry.pageNumber;
+
+  const sampleScanDarkness = (x: number, y: number): number => {
+    if (useHighRes) {
+      return 255 - scanRgba[(y * scanWidth + x) * 4];
+    }
+    return maxInk[y * sepData.width + x];
+  };
 
   const barcodes: DetectedBarcode[] = [];
   const issues: PreflightIssue[] = [];
@@ -395,8 +441,11 @@ export async function analyzePageBarcodes(
   for (const raw of rawResults) {
     const format = normalizeBarcodeFormat(raw.format);
     if (!format) continue;
-    // returnErrors によりノイズが極端な空文字で返るケースを除外
-    if (!raw.text || raw.text.trim().length === 0) continue;
+
+    // returnErrors によりノイズが極端な空文字で返るケースを除外（ただし ChecksumError は報告対象）
+    const isChecksumErr = !raw.isValid && /checksum/i.test(raw.error ?? '');
+    const decodedText = raw.text?.trim() ?? '';
+    if (decodedText.length === 0 && !isChecksumErr) continue;
 
     const pos = raw.position;
     const xs = [pos.topLeft.x, pos.topRight.x, pos.bottomRight.x, pos.bottomLeft.x];
@@ -435,7 +484,9 @@ export async function analyzePageBarcodes(
       magnification = widthMm / EAN8_STD_WIDTH_MM;
     }
 
-    const checkDigitValid = verifyBarcodeCheckDigit(format, raw.text, raw.isValid);
+    const checkDigitValid = isChecksumErr
+      ? false
+      : verifyBarcodeCheckDigit(format, decodedText, raw.isValid);
     const usedArtworkPlates = analyzeBarcodePlateUsage(
       sepData,
       maxInk,
@@ -448,41 +499,44 @@ export async function analyzePageBarcodes(
 
     let quietZoneLeftMm: number | undefined;
     let quietZoneRightMm: number | undefined;
-    let quietZoneRequiredMm: number | undefined;
+    let quietZoneRequiredLeftMm: number | undefined;
+    let quietZoneRequiredRightMm: number | undefined;
 
     if (format !== 'QRCode') {
-      const sepPos: ReadResult['position'] = {
-        topLeft: { x: pos.topLeft.x * sepPxPerScanPx, y: pos.topLeft.y * sepPxPerScanPx },
-        topRight: { x: pos.topRight.x * sepPxPerScanPx, y: pos.topRight.y * sepPxPerScanPx },
-        bottomRight: {
-          x: pos.bottomRight.x * sepPxPerScanPx,
-          y: pos.bottomRight.y * sepPxPerScanPx,
-        },
-        bottomLeft: {
-          x: pos.bottomLeft.x * sepPxPerScanPx,
-          y: pos.bottomLeft.y * sepPxPerScanPx,
-        },
-      };
-      const qz = measureLinearQuietZonesMm(sepData, maxInk, sepPos, sepPxToMm);
-      quietZoneLeftMm = qz.leftMm;
-      quietZoneRightMm = qz.rightMm;
-      if (format === 'EAN-13') {
-        // EAN-13 は左 11X・右 7X。比較指標として最小側 7X と左側 11X を個別評価
-        quietZoneRequiredMm = (widthMm / 95) * 11;
-      } else if (format === 'EAN-8') {
-        quietZoneRequiredMm = (widthMm / 67) * 7;
-      } else {
-        quietZoneRequiredMm = Math.max(2.0, widthMm * 0.08);
+      const qz = measureLinearQuietZonesMm(
+        scanWidth,
+        scanHeight,
+        sampleScanDarkness,
+        pos,
+        scanPxToMm,
+      );
+      if (qz) {
+        quietZoneLeftMm = qz.leftMm;
+        quietZoneRightMm = qz.rightMm;
+        if (format === 'EAN-13') {
+          const moduleMm = widthMm / 95;
+          quietZoneRequiredLeftMm = 11 * moduleMm;
+          quietZoneRequiredRightMm = 7 * moduleMm;
+        } else if (format === 'EAN-8') {
+          const moduleMm = widthMm / 67;
+          quietZoneRequiredLeftMm = 7 * moduleMm;
+          quietZoneRequiredRightMm = 7 * moduleMm;
+        } else {
+          const req = Math.max(2.0, widthMm * 0.08);
+          quietZoneRequiredLeftMm = req;
+          quietZoneRequiredRightMm = req;
+        }
       }
     }
 
     seq += 1;
     const barcodeId = `p${pageNum}-bc-${seq}`;
+    const displayText = decodedText || '(チェックディジット不正)';
     const detected: DetectedBarcode = {
       id: barcodeId,
       pageNumber: pageNum,
       format,
-      text: raw.text,
+      text: displayText,
       bboxPt,
       widthMm,
       heightMm,
@@ -491,7 +545,8 @@ export async function analyzePageBarcodes(
       usedArtworkPlates,
       quietZoneLeftMm,
       quietZoneRightMm,
-      quietZoneRequiredMm,
+      quietZoneRequiredLeftMm,
+      quietZoneRequiredRightMm,
     };
     barcodes.push(detected);
 
@@ -503,9 +558,10 @@ export async function analyzePageBarcodes(
         pageNumber: pageNum,
         severity: checkDigitSeverity,
         category: 'barcode',
+        barcodeId,
         title: `バーコードのチェックディジットが不正です（${format}）`,
-        detail: `${format}「${raw.text}」のチェックディジット（検算桁）が規格と一致しません。POS や物流スキャナで読み取りエラーとなる恐れがあります。`,
-        measuredValue: raw.text,
+        detail: `${format}「${displayText}」のチェックディジット（検算桁）が規格と一致しません。POS や物流スキャナで読み取りエラーとなる恐れがあります。`,
+        measuredValue: displayText,
         thresholdValue: '規格チェックディジット一致',
         recommendation:
           'バーコード生成ソフトまたは PackEdge / Illustrator のバーコード機能で正しいチェックディジットを再計算し、バーコードを再生成してください。',
@@ -524,8 +580,9 @@ export async function analyzePageBarcodes(
         pageNumber: pageNum,
         severity: multiPlateSeverity,
         category: 'barcode',
+        barcodeId,
         title: `バーコードが複数版掛け合わせになっています（${format}）`,
-        detail: `${format}「${raw.text}」のバー部分が ${usedArtworkPlates.length} 版の掛け合わせ（${plateDesc}）で構成されています。見当ズレによりバー幅が太り、読み取り不能になるリスクが高い状態です。`,
+        detail: `${format}「${displayText}」のバー部分が ${usedArtworkPlates.length} 版の掛け合わせ（${plateDesc}）で構成されています。見当ズレによりバー幅が太り、読み取り不能になるリスクが高い状態です。`,
         measuredValue: `${usedArtworkPlates.length} 版（${plateDesc}）`,
         thresholdValue: '絵柄 1 版単色（K100% または単一濃色特色）',
         recommendation:
@@ -544,8 +601,9 @@ export async function analyzePageBarcodes(
             pageNumber: pageNum,
             severity: sizeSeverity,
             category: 'barcode',
+            barcodeId,
             title: `バーコードの倍率が基準未満です（${format}: 約 ${magnification.toFixed(2)} 倍）`,
-            detail: `${format}「${raw.text}」の実寸バー幅が ${widthMm.toFixed(1)} mm（標準比 約 ${(magnification * 100).toFixed(0)}%）となっており、基準倍率 ${ruleConfig.minJanMagnification.toFixed(2)} 倍を下回っています。`,
+            detail: `${format}「${displayText}」の実寸バー幅が ${widthMm.toFixed(1)} mm（標準比 約 ${(magnification * 100).toFixed(0)}%）となっており、基準倍率 ${ruleConfig.minJanMagnification.toFixed(2)} 倍を下回っています。`,
             measuredValue: `${magnification.toFixed(2)} 倍 (${widthMm.toFixed(1)} mm)`,
             thresholdValue: `${ruleConfig.minJanMagnification.toFixed(2)} 倍以上`,
             recommendation:
@@ -562,8 +620,9 @@ export async function analyzePageBarcodes(
             pageNumber: pageNum,
             severity: sizeSeverity,
             category: 'barcode',
+            barcodeId,
             title: `QR コードのサイズが基準未満です（${widthMm.toFixed(1)}×${heightMm.toFixed(1)} mm）`,
-            detail: `QRCode「${raw.text}」の実寸が ${widthMm.toFixed(1)} × ${heightMm.toFixed(1)} mm で、最小目安 ${ruleConfig.minQrSizeMm.toFixed(1)} mm を下回っています。`,
+            detail: `QRCode「${displayText}」の実寸が ${widthMm.toFixed(1)} × ${heightMm.toFixed(1)} mm で、最小目安 ${ruleConfig.minQrSizeMm.toFixed(1)} mm を下回っています。`,
             measuredValue: `${minEdge.toFixed(1)} mm`,
             thresholdValue: `${ruleConfig.minQrSizeMm.toFixed(1)} mm 以上`,
             recommendation:
@@ -578,24 +637,14 @@ export async function analyzePageBarcodes(
     if (
       quietZoneSeverity &&
       quietZoneLeftMm !== undefined &&
-      quietZoneRightMm !== undefined
+      quietZoneRightMm !== undefined &&
+      quietZoneRequiredLeftMm !== undefined &&
+      quietZoneRequiredRightMm !== undefined
     ) {
-      const moduleMm =
-        format === 'EAN-13' ? widthMm / 95 : format === 'EAN-8' ? widthMm / 67 : widthMm * 0.01;
-      const reqLeftMm =
-        format === 'EAN-13'
-          ? 11 * moduleMm
-          : format === 'EAN-8'
-            ? 7 * moduleMm
-            : Math.max(2.0, widthMm * 0.08);
-      const reqRightMm =
-        format === 'EAN-13' || format === 'EAN-8'
-          ? 7 * moduleMm
-          : Math.max(2.0, widthMm * 0.08);
-
-      // ラスタライズ・アンチエイリアス誤差を吸収するため規定の 75% 未満を不足判定
-      const leftShort = quietZoneLeftMm < reqLeftMm * 0.75;
-      const rightShort = quietZoneRightMm < reqRightMm * 0.75;
+      // ラスタライズ 1〜2px 誤差分（固定 0.35mm）のみ許容し、規定余白を下回る場合を確実に検出
+      const leftShort = quietZoneLeftMm < quietZoneRequiredLeftMm - QUIET_ZONE_RASTER_TOLERANCE_MM;
+      const rightShort =
+        quietZoneRightMm < quietZoneRequiredRightMm - QUIET_ZONE_RASTER_TOLERANCE_MM;
 
       if (leftShort || rightShort) {
         const sides = [leftShort ? '左' : null, rightShort ? '右' : null]
@@ -607,10 +656,11 @@ export async function analyzePageBarcodes(
           pageNumber: pageNum,
           severity: quietZoneSeverity,
           category: 'barcode',
+          barcodeId,
           title: `バーコードのクワイエットゾーン（${sides}余白）が不足しています（${format}）`,
-          detail: `${format}「${raw.text}」の左右余白が 左 ${quietZoneLeftMm.toFixed(1)} mm / 右 ${quietZoneRightMm.toFixed(1)} mm です（目安: 左 ${reqLeftMm.toFixed(1)} mm / 右 ${reqRightMm.toFixed(1)} mm 以上）。バーの近傍に絵柄・罫線・文字が近接しています。`,
+          detail: `${format}「${displayText}」の左右余白が 左 ${quietZoneLeftMm.toFixed(1)} mm / 右 ${quietZoneRightMm.toFixed(1)} mm です（目安: 左 ${quietZoneRequiredLeftMm.toFixed(1)} mm / 右 ${quietZoneRequiredRightMm.toFixed(1)} mm 以上）。バーの近傍に絵柄・罫線・文字が近接しています。`,
           measuredValue: `左 ${quietZoneLeftMm.toFixed(1)} mm / 右 ${quietZoneRightMm.toFixed(1)} mm`,
-          thresholdValue: `左 ${reqLeftMm.toFixed(1)} mm / 右 ${reqRightMm.toFixed(1)} mm 以上`,
+          thresholdValue: `左 ${quietZoneRequiredLeftMm.toFixed(1)} mm / 右 ${quietZoneRequiredRightMm.toFixed(1)} mm 以上`,
           recommendation:
             'バーコード左右のクワイエットゾーン（白余白）を確保するため、近接するデザイン要素・枠線を離すか白窓（白地）を広げてください。',
           bboxPt,

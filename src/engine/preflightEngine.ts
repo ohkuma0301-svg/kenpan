@@ -288,7 +288,7 @@ export async function inspectDocument(
       onProgress?.({
         stage: 'analyzing-pages',
         message: `ページ ${i + 1} / ${pageCount} の構造・フォント・画像・色空間を解析しています...`,
-        percent: 30 + Math.round(((i + 1) / pageCount) * 50),
+        percent: 30 + Math.round(((i + 1) / pageCount) * 35),
       });
 
       const page = pdfDoc.loadPage(i);
@@ -348,10 +348,12 @@ export async function inspectDocument(
         allIssues.push(...hairlineIssues);
 
         // 分版ラスタライズ解析（表示中ページのみ 300 DPI 高精細可、他ページは常に 150 DPI 標準でメモリ保護）
+        const phaseBase = 65 + Math.round((i / pageCount) * 30);
+        const phaseSpan = Math.max(1, Math.round(30 / pageCount));
         onProgress?.({
           stage: 'analyzing-pages',
           message: `ページ ${i + 1} / ${pageCount} の総インキ量・網点を解析しています...`,
-          percent: 75 + Math.round(((i + 1) / pageCount) * 15),
+          percent: Math.min(94, phaseBase + Math.round(phaseSpan * 0.4)),
         });
         const pageDpi =
           opts.highResPageIndex === i ? (opts.targetDpi ?? DEFAULT_RENDER_DPI) : DEFAULT_RENDER_DPI;
@@ -369,10 +371,11 @@ export async function inspectDocument(
         onProgress?.({
           stage: 'analyzing-pages',
           message: `ページ ${i + 1} / ${pageCount} のバーコードを検査しています...`,
-          percent: 82 + Math.round(((i + 1) / pageCount) * 10),
+          percent: Math.min(95, phaseBase + phaseSpan),
         });
+        // 大判ページで既に縮小済みの場合は同じ上限に当たるため冗長な再レンダリングをスキップする
         const highResScan =
-          sepData.effectiveDpi < 240
+          !sepData.wasDownscaled && sepData.effectiveDpi < 240
             ? renderArtworkScanSurfaceFromPage(page, classifiedPlates, 300)
             : undefined;
         const barcodeAnalysis = await analyzePageBarcodes(
@@ -492,6 +495,7 @@ export async function renderDocumentThumbnails(
   bytes: Uint8Array,
   maxEdgePx = 120,
 ): Promise<PageThumbnail[]> {
+  const safeMaxEdge = Math.max(16, Math.round(maxEdgePx));
   const pdfDoc = openValidatedPdfDocument(bytes);
   try {
     const pageCount = pdfDoc.countPages();
@@ -503,7 +507,7 @@ export async function renderDocumentThumbnails(
         const mediaRect = page.getBounds('MediaBox');
         const widthPt = Math.max(1, mediaRect[2] - mediaRect[0]);
         const heightPt = Math.max(1, mediaRect[3] - mediaRect[1]);
-        const scale = Math.min(maxEdgePx / Math.max(widthPt, heightPt), 2);
+        const scale = Math.min(safeMaxEdge / Math.max(widthPt, heightPt), 2);
         const matrix = mupdf.Matrix.scale(scale, scale);
         const pixmap = page.toPixmap(
           matrix,

@@ -2,12 +2,14 @@ import mupdf, {
   BlendMode,
   Color,
   ColorSpace,
+  Device,
   DrawDevice,
   Image as MuPdfImage,
   Matrix,
   PDFDocument,
   PDFPage,
   Path,
+  Pixmap,
   Rect,
   StrokeState,
   Text,
@@ -459,9 +461,23 @@ export async function renderPageSeparations(
   }
 }
 
+function safeCloseAndDestroy(obj: { close?: () => void; destroy?: () => void } | null): void {
+  if (!obj) return;
+  try {
+    obj.close?.();
+  } catch {
+    // ignore close errors during cleanup
+  }
+  try {
+    obj.destroy?.();
+  } catch {
+    // ignore destroy errors during cleanup
+  }
+}
+
 /**
  * バーコード高精度検出用の軽量 1 パス絵柄グレースケール画像を生成する（白版・抜き型・ニス除外、既定 300 DPI）。
- * 150 DPI では潰れやすい縮小 JAN（0.65 倍等）や極小 QR を誤読ゼロでデコードするために使用する。
+ * 絵柄特色は代替色の明度に左右されず tint 濃度（1 - tint）で黒側へ描画するため、黄色系などの単一特色バーコードも確実に検出できる。
  */
 export function renderArtworkScanSurfaceFromPage(
   page: PDFPage,
@@ -480,54 +496,84 @@ export function renderArtworkScanSurfaceFromPage(
     roleByName.set(p.name, p.role);
   }
 
-  const grayPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, width, height], false);
-  grayPm.clear(255);
-  const drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, grayPm);
+  let grayPm: Pixmap | null = null;
+  let drawDev: DrawDevice | null = null;
+  let filterDev: Device | null = null;
 
-  const shouldSkipSpecialSpot = (cs: ColorSpace | null): boolean => {
-    if (!cs) return false;
+  const mapArtworkColor = (
+    cs: ColorSpace | null,
+    color: number[],
+  ): { skip: boolean; cs: ColorSpace; color: Color } => {
+    if (!cs) {
+      return { skip: false, cs: mupdf.ColorSpace.DeviceGray, color: [0] };
+    }
     const spotNames = parseSpotNamesFromColorSpaceName(cs.getName());
-    return spotNames.length > 0 && isSpecialNonKnockoutSpot(spotNames, roleByName);
+    if (spotNames.length > 0) {
+      if (isSpecialNonKnockoutSpot(spotNames, roleByName)) {
+        return { skip: true, cs: mupdf.ColorSpace.DeviceGray, color: [1] };
+      }
+      // 絵柄特色は代替色の輝度（黄色等で薄くなる）を使わず、最大 tint 濃度を黒側へ写像する
+      let maxTint = 0;
+      for (let i = 0; i < spotNames.length; i += 1) {
+        const role = roleByName.get(spotNames[i]);
+        if (role !== undefined && isSpecialLayerPlateRole(role)) continue;
+        const t = color[i] ?? 1;
+        if (t > maxTint) maxTint = t;
+      }
+      const gray = Math.max(0, Math.min(1, 1 - maxTint));
+      return { skip: false, cs: mupdf.ColorSpace.DeviceGray, color: [gray] };
+    }
+    return { skip: false, cs, color: color as Color };
   };
 
-  const filterDev = new mupdf.Device({
-    ...createPassThroughCallbacks(drawDev),
-    fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
-      if (!shouldSkipSpecialSpot(colorspace)) {
-        drawDev.fillPath(path, evenOdd, ctm, colorspace, color as Color, alpha);
-      }
-    },
-    strokePath(path, stroke, ctm, colorspace, color, alpha) {
-      if (!shouldSkipSpecialSpot(colorspace)) {
-        drawDev.strokePath(path, stroke, ctm, colorspace, color as Color, alpha);
-      }
-    },
-    fillText(text, ctm, colorspace, color, alpha) {
-      if (!shouldSkipSpecialSpot(colorspace)) {
-        drawDev.fillText(text, ctm, colorspace, color as Color, alpha);
-      }
-    },
-    strokeText(text, stroke, ctm, colorspace, color, alpha) {
-      if (!shouldSkipSpecialSpot(colorspace)) {
-        drawDev.strokeText(text, stroke, ctm, colorspace, color as Color, alpha);
-      }
-    },
-    fillShade(shade, ctm, alpha) {
-      drawDev.fillShade(shade, ctm, alpha);
-    },
-    fillImage(image, ctm, alpha) {
-      drawDev.fillImage(image, ctm, alpha);
-    },
-    fillImageMask(image, ctm, colorspace, color, alpha) {
-      if (!shouldSkipSpecialSpot(colorspace)) {
-        drawDev.fillImageMask(image, ctm, colorspace, color as Color, alpha);
-      }
-    },
-  });
-
   try {
+    grayPm = new mupdf.Pixmap(mupdf.ColorSpace.DeviceGray, [0, 0, width, height], false);
+    grayPm.clear(255);
+    drawDev = new mupdf.DrawDevice(mupdf.Matrix.identity, grayPm);
+    const activeDrawDev = drawDev;
+
+    filterDev = new mupdf.Device({
+      ...createPassThroughCallbacks(activeDrawDev),
+      fillPath(path, evenOdd, ctm, colorspace, color, alpha) {
+        const mapped = mapArtworkColor(colorspace, color);
+        if (!mapped.skip) {
+          activeDrawDev.fillPath(path, evenOdd, ctm, mapped.cs, mapped.color, alpha);
+        }
+      },
+      strokePath(path, stroke, ctm, colorspace, color, alpha) {
+        const mapped = mapArtworkColor(colorspace, color);
+        if (!mapped.skip) {
+          activeDrawDev.strokePath(path, stroke, ctm, mapped.cs, mapped.color, alpha);
+        }
+      },
+      fillText(text, ctm, colorspace, color, alpha) {
+        const mapped = mapArtworkColor(colorspace, color);
+        if (!mapped.skip) {
+          activeDrawDev.fillText(text, ctm, mapped.cs, mapped.color, alpha);
+        }
+      },
+      strokeText(text, stroke, ctm, colorspace, color, alpha) {
+        const mapped = mapArtworkColor(colorspace, color);
+        if (!mapped.skip) {
+          activeDrawDev.strokeText(text, stroke, ctm, mapped.cs, mapped.color, alpha);
+        }
+      },
+      fillShade(shade, ctm, alpha) {
+        activeDrawDev.fillShade(shade, ctm, alpha);
+      },
+      fillImage(image, ctm, alpha) {
+        activeDrawDev.fillImage(image, ctm, alpha);
+      },
+      fillImageMask(image, ctm, colorspace, color, alpha) {
+        const mapped = mapArtworkColor(colorspace, color);
+        if (!mapped.skip) {
+          activeDrawDev.fillImageMask(image, ctm, mapped.cs, mapped.color, alpha);
+        }
+      },
+    });
+
     page.run(filterDev, scaleMatrix);
-    drawDev.close();
+    activeDrawDev.close();
     const grayPixels = grayPm.getPixels();
     const pixelCount = width * height;
     const rgba = new Uint8ClampedArray(pixelCount * 4);
@@ -541,10 +587,9 @@ export function renderArtworkScanSurfaceFromPage(
     }
     return { width, height, effectiveDpi, rgba };
   } finally {
-    filterDev.close();
-    filterDev.destroy();
-    drawDev.destroy();
-    grayPm.destroy();
+    safeCloseAndDestroy(filterDev);
+    safeCloseAndDestroy(drawDev);
+    safeCloseAndDestroy(grayPm);
   }
 }
 

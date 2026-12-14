@@ -17,16 +17,32 @@ function ThumbnailCanvas({ thumbnail }: { thumbnail: PageThumbnail }) {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    if (
+      thumbnail.width <= 0 ||
+      thumbnail.height <= 0 ||
+      thumbnail.rgba.length !== thumbnail.width * thumbnail.height * 4
+    ) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
+
     canvas.width = thumbnail.width;
     canvas.height = thumbnail.height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const imgData = new ImageData(
-      new Uint8ClampedArray(thumbnail.rgba),
-      thumbnail.width,
-      thumbnail.height,
-    );
-    ctx.putImageData(imgData, 0, 0);
+    if (ctx) {
+      const imgData = new ImageData(
+        new Uint8ClampedArray(thumbnail.rgba),
+        thumbnail.width,
+        thumbnail.height,
+      );
+      ctx.putImageData(imgData, 0, 0);
+    }
+
+    return () => {
+      canvas.width = 0;
+      canvas.height = 0;
+    };
   }, [thumbnail]);
 
   return (

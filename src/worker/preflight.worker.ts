@@ -16,19 +16,24 @@ import type { PlateRoleOverrides, PreflightRuleConfig } from '../engine/types';
 import { WorkerRequest, WorkerResponse } from './protocol';
 
 interface CachedDocument {
+  documentId: string;
   bytes: Uint8Array;
   fileName: string;
   declaredSize: number;
 }
 
 let cachedDoc: CachedDocument | null = null;
+/**
+ * 非同期メッセージの同時割り込み（await 中の cachedDoc 上書き等）を防ぐ直列実行チェーン。
+ */
+let requestChain: Promise<void> = Promise.resolve();
 
-function requireCachedDocument(): CachedDocument {
-  if (!cachedDoc) {
+function requireCachedDocument(expectedDocumentId: string): CachedDocument {
+  if (!cachedDoc || cachedDoc.documentId !== expectedDocumentId) {
     throw new PreflightError(
       'NO_DOCUMENT_LOADED',
-      '現在読み込まれているドキュメントがありません。',
-      'PDF または PDF 互換 .ai ファイルを再度アップロードしてください。',
+      '対象ドキュメントがワーカーのメモリに読み込まれていません。',
+      'ファイルを再選択して再度お試しください。',
     );
   }
   return cachedDoc;
@@ -140,9 +145,7 @@ async function runInspectionWithCapturedSeparation(
   );
 }
 
-self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const req = event.data;
-
+async function handleRequest(req: WorkerRequest): Promise<void> {
   try {
     if (req.type === 'clear-document') {
       cachedDoc = null;
@@ -153,7 +156,6 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     if (req.type === 'inspect-and-render') {
       const bytes = new Uint8Array(req.buffer);
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
-      cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
 
       await runInspectionWithCapturedSeparation(
         req.id,
@@ -167,19 +169,37 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         dpi,
         true,
       );
+
+      // 成功した後にのみキャッシュを確定する（失敗時に既存キャッシュや状態を汚さない）
+      cachedDoc = {
+        documentId: req.documentId,
+        bytes,
+        fileName: req.fileName,
+        declaredSize: req.declaredSizeBytes,
+      };
       return;
     }
 
     if (req.type === 're-inspect') {
-      const doc = requireCachedDocument();
+      let targetDoc: CachedDocument;
+      if (req.buffer && req.fileName !== undefined && req.declaredSizeBytes !== undefined) {
+        targetDoc = {
+          documentId: req.documentId,
+          bytes: new Uint8Array(req.buffer),
+          fileName: req.fileName,
+          declaredSize: req.declaredSizeBytes,
+        };
+      } else {
+        targetDoc = requireCachedDocument(req.documentId);
+      }
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
 
       await runInspectionWithCapturedSeparation(
         req.id,
         {
-          fileName: doc.fileName,
-          bytes: doc.bytes,
-          declaredSizeBytes: doc.declaredSize,
+          fileName: targetDoc.fileName,
+          bytes: targetDoc.bytes,
+          declaredSizeBytes: targetDoc.declaredSize,
           ruleConfig: req.ruleConfig,
           plateRoleOverrides: req.plateRoleOverrides,
         },
@@ -187,13 +207,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         dpi,
         false,
       );
+
+      cachedDoc = targetDoc;
       return;
     }
 
     if (req.type === 'load-and-render') {
       const bytes = new Uint8Array(req.buffer);
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
-      cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
 
       postResponse({
         id: req.id,
@@ -212,12 +233,18 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         dpi,
       );
 
+      cachedDoc = {
+        documentId: req.documentId,
+        bytes,
+        fileName: req.fileName,
+        declaredSize: req.declaredSizeBytes,
+      };
       postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);
       return;
     }
 
     if (req.type === 'render-page') {
-      const doc = requireCachedDocument();
+      const doc = requireCachedDocument(req.documentId);
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
 
       postResponse({
@@ -240,9 +267,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       postResponse({ id: req.id, type: 'rendered', rendered, separations }, transfers);
     }
   } catch (err) {
-    if (req.type === 'inspect-and-render') {
+    if (req.type === 'inspect-and-render' || req.type === 'load-and-render') {
       cachedDoc = null;
     }
     postResponse(serializeError(req.id, err));
   }
+}
+
+self.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  const req = event.data;
+  requestChain = requestChain.then(() => handleRequest(req));
 };

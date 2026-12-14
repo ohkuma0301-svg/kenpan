@@ -3,7 +3,7 @@ import {
   DocumentInspectionResult,
   InspectionHistoryEntry,
 } from '../engine/types';
-import { HISTORY_STORE_NAME, openKenpanDatabase } from './db';
+import { HISTORY_STORE_NAME, runStoreTransaction } from './db';
 
 export const MAX_HISTORY_ENTRIES = 100;
 
@@ -38,23 +38,29 @@ export function createHistoryEntryFromResult(
   };
 }
 
-export function sortHistoryDesc(entries: readonly InspectionHistoryEntry[]): InspectionHistoryEntry[] {
-  return [...entries].sort((a, b) => b.inspectedAt.localeCompare(a.inspectedAt));
+/** ISO 8601 文字列をロケール非依存のコードポイント降順で並べる */
+export function sortHistoryDesc(
+  entries: readonly InspectionHistoryEntry[],
+): InspectionHistoryEntry[] {
+  return [...entries].sort((a, b) =>
+    b.inspectedAt < a.inspectedAt ? -1 : b.inspectedAt > a.inspectedAt ? 1 : 0,
+  );
 }
 
 export async function loadInspectionHistory(): Promise<InspectionHistoryEntry[]> {
   try {
-    const db = await openKenpanDatabase();
-    return await new Promise<InspectionHistoryEntry[]>((resolve, reject) => {
-      const tx = db.transaction(HISTORY_STORE_NAME, 'readonly');
-      const req = tx.objectStore(HISTORY_STORE_NAME).getAll();
-      req.onsuccess = () => {
-        const list = (req.result as InspectionHistoryEntry[]) ?? [];
-        resolve(sortHistoryDesc(list));
-      };
-      req.onerror = () => reject(req.error);
-      tx.oncomplete = () => db.close();
-    });
+    const list = await runStoreTransaction<InspectionHistoryEntry[]>(
+      HISTORY_STORE_NAME,
+      'readonly',
+      (store, setResult) => {
+        const req = store.getAll();
+        req.onsuccess = () => {
+          setResult(sortHistoryDesc((req.result as InspectionHistoryEntry[]) ?? []));
+        };
+      },
+      '検査履歴の読み込みに失敗しました。',
+    );
+    return list ?? [];
   } catch {
     return [];
   }
@@ -62,72 +68,56 @@ export async function loadInspectionHistory(): Promise<InspectionHistoryEntry[]>
 
 export async function saveInspectionHistoryEntry(entry: InspectionHistoryEntry): Promise<void> {
   try {
-    const db = await openKenpanDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(HISTORY_STORE_NAME, 'readwrite');
-      const store = tx.objectStore(HISTORY_STORE_NAME);
-      store.put(entry);
-
-      const getAllReq = store.getAll();
-      getAllReq.onsuccess = () => {
-        const all = sortHistoryDesc((getAllReq.result as InspectionHistoryEntry[]) ?? []);
-        if (all.length > MAX_HISTORY_ENTRIES) {
-          for (const stale of all.slice(MAX_HISTORY_ENTRIES)) {
-            store.delete(stale.id);
+    await runStoreTransaction<void>(
+      HISTORY_STORE_NAME,
+      'readwrite',
+      (store) => {
+        store.put(entry);
+        const getAllReq = store.getAll();
+        getAllReq.onsuccess = () => {
+          const all = sortHistoryDesc((getAllReq.result as InspectionHistoryEntry[]) ?? []);
+          if (all.length > MAX_HISTORY_ENTRIES) {
+            for (const stale of all.slice(MAX_HISTORY_ENTRIES)) {
+              store.delete(stale.id);
+            }
           }
-        }
-      };
-
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('検査履歴の保存に失敗しました。'));
-      };
-    });
+        };
+      },
+      '検査履歴の保存に失敗しました。',
+    );
   } catch {
-    // IndexedDB 非対応・容量制限時はアプリ動作を止めない
+    // IndexedDB 非対応・容量制限時は検版処理自体を止めない
   }
 }
 
-export async function deleteInspectionHistoryEntry(id: string): Promise<void> {
+export async function deleteInspectionHistoryEntry(id: string): Promise<boolean> {
   try {
-    const db = await openKenpanDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(HISTORY_STORE_NAME, 'readwrite');
-      tx.objectStore(HISTORY_STORE_NAME).delete(id);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('検査履歴の削除に失敗しました。'));
-      };
-    });
+    await runStoreTransaction<void>(
+      HISTORY_STORE_NAME,
+      'readwrite',
+      (store) => {
+        store.delete(id);
+      },
+      '検査履歴の削除に失敗しました。',
+    );
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }
 
-export async function clearInspectionHistory(): Promise<void> {
+export async function clearInspectionHistory(): Promise<boolean> {
   try {
-    const db = await openKenpanDatabase();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(HISTORY_STORE_NAME, 'readwrite');
-      tx.objectStore(HISTORY_STORE_NAME).clear();
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error ?? new Error('検査履歴の全削除に失敗しました。'));
-      };
-    });
+    await runStoreTransaction<void>(
+      HISTORY_STORE_NAME,
+      'readwrite',
+      (store) => {
+        store.clear();
+      },
+      '検査履歴の全削除に失敗しました。',
+    );
+    return true;
   } catch {
-    // ignore
+    return false;
   }
 }

@@ -48,6 +48,7 @@ interface PreviewCanvasProps {
   isLoading: boolean;
   progress: InspectionProgress | null;
   error: PreflightError | null;
+  externalDragOver?: boolean;
   onDropFiles: (files: File[]) => void;
 }
 
@@ -96,12 +97,14 @@ export function PreviewCanvas({
   isLoading,
   progress,
   error,
+  externalDragOver = false,
   onDropFiles,
 }: PreviewCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dragCounterRef = useRef(0);
+  const lastHandledFocusSeqRef = useRef(0);
 
   const [viewport, setViewport] = useState<ViewportState>({ scale: 1, x: 0, y: 0 });
   const [isDragging, setIsDragging] = useState(false);
@@ -221,42 +224,69 @@ export function PreviewCanvas({
     const overlayCanvas = overlayCanvasRef.current;
     if (!overlayCanvas) return;
     if (!analysisOverlay) {
-      const ctx = overlayCanvas.getContext('2d');
-      ctx?.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      // 非表示時にバックバッファ（最大 64MB）を確実に解放する
+      overlayCanvas.width = 0;
+      overlayCanvas.height = 0;
       return;
     }
     overlayCanvas.width = analysisOverlay.width;
     overlayCanvas.height = analysisOverlay.height;
     const ctx = overlayCanvas.getContext('2d');
-    if (!ctx) return;
-    ctx.putImageData(
-      new ImageData(
-        new Uint8ClampedArray(analysisOverlay.rgba),
-        analysisOverlay.width,
-        analysisOverlay.height,
-      ),
-      0,
-      0,
-    );
+    if (ctx) {
+      ctx.putImageData(
+        new ImageData(
+          new Uint8ClampedArray(analysisOverlay.rgba),
+          analysisOverlay.width,
+          analysisOverlay.height,
+        ),
+        0,
+        0,
+      );
+    }
+    return () => {
+      overlayCanvas.width = 0;
+      overlayCanvas.height = 0;
+    };
   }, [analysisOverlay]);
 
-  // キャンバス描画
+  // キャンバス描画と解放
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !activePixels) return;
+    if (!canvas) return;
+    if (!activePixels) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
 
     canvas.width = activePixels.width;
     canvas.height = activePixels.height;
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const imageData = new ImageData(
-      new Uint8ClampedArray(activePixels.rgba),
-      activePixels.width,
-      activePixels.height,
-    );
-    ctx.putImageData(imageData, 0, 0);
+    if (ctx) {
+      const imageData = new ImageData(
+        new Uint8ClampedArray(activePixels.rgba),
+        activePixels.width,
+        activePixels.height,
+      );
+      ctx.putImageData(imageData, 0, 0);
+    }
   }, [activePixels]);
+
+  // アンマウント時にメインキャンバスのバックバッファも明示解放
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const overlay = overlayCanvasRef.current;
+    return () => {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      if (overlay) {
+        overlay.width = 0;
+        overlay.height = 0;
+      }
+    };
+  }, []);
 
   // 新規ページ読み込み完了時に全体フィット
   useEffect(() => {
@@ -279,7 +309,10 @@ export function PreviewCanvas({
   const ptToPxY = activePixels ? activePixels.height / mediaHeightPt : 1;
 
   // 右ペインの指摘またはバーコードクリック時に該当座標へ自動ズーム＆中央配置
+  // focusRequestSeq ごとに 1 回のみ実行し、分版 ON/OFF（activePixels 再生成）でズーム位置がリセットされるのを防ぐ
   useEffect(() => {
+    if (focusRequestSeq === 0 || focusRequestSeq === lastHandledFocusSeqRef.current) return;
+
     const focusTarget =
       selectedIssue?.bboxPt && (!pageGeometry || selectedIssue.pageNumber === pageGeometry.pageNumber)
         ? selectedIssue.bboxPt
@@ -288,10 +321,12 @@ export function PreviewCanvas({
           ? selectedBarcode.bboxPt
           : null;
 
-    if (focusRequestSeq === 0 || !focusTarget || !activePixels) return;
+    if (!focusTarget || !activePixels) return;
 
     const container = containerRef.current;
     if (!container) return;
+
+    lastHandledFocusSeqRef.current = focusRequestSeq;
 
     const box = focusTarget;
     const boxW = Math.max(16, (box.x1 - box.x0) * ptToPxX);
@@ -743,11 +778,13 @@ export function PreviewCanvas({
           </div>
         )}
 
-        {isDragOver && (
+        {(isDragOver || externalDragOver) && (
           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-sky-950/60 backdrop-blur-[1px]">
             <div className="rounded-xl border-2 border-dashed border-sky-400 bg-slate-900/90 px-8 py-6 text-center shadow-xl">
               <FileUp className="mx-auto mb-2 h-8 w-8 text-sky-400" />
-              <p className="text-sm font-semibold text-sky-100">ここにドロップして検版を開始</p>
+              <p className="text-sm font-semibold text-sky-100">
+                ここにドロップして検版キューへ追加（複数ファイル対応）
+              </p>
             </div>
           </div>
         )}

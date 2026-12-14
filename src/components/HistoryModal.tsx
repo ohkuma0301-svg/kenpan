@@ -1,5 +1,15 @@
-import { AlertCircle, AlertTriangle, CheckCircle2, History, ShieldCheck, Trash2, X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  History,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { InspectionHistoryEntry } from '../engine/types';
+import { formatFileSize } from '../storage/sessionQueue';
 
 interface HistoryModalProps {
   entries: InspectionHistoryEntry[];
@@ -9,23 +19,17 @@ interface HistoryModalProps {
 }
 
 function formatDateTime(iso: string): string {
-  try {
-    return new Date(iso).toLocaleString('ja-JP', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch {
-    return iso;
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso || '日時不明';
   }
-}
-
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${bytes} B`;
+  return date.toLocaleString('ja-JP', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function HistoryModal({
@@ -34,13 +38,54 @@ export function HistoryModal({
   onDeleteEntry,
   onClearAll,
 }: HistoryModalProps) {
+  const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [isMutating, setIsMutating] = useState(false);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose]);
+
+  const handleDelete = async (id: string) => {
+    setIsMutating(true);
+    try {
+      await onDeleteEntry(id);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
+  const handleClearAllClick = async () => {
+    if (!confirmClearAll) {
+      setConfirmClearAll(true);
+      return;
+    }
+    setIsMutating(true);
+    try {
+      await onClearAll();
+      setConfirmClearAll(false);
+    } finally {
+      setIsMutating(false);
+    }
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="history-modal-title"
+    >
       <div className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-700 bg-slate-900 shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <History className="h-4 w-4 text-sky-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <h2 id="history-modal-title" className="text-sm font-semibold text-slate-100">
               検版履歴（軽量サマリー・最大 100 件）
             </h2>
           </div>
@@ -48,11 +93,17 @@ export function HistoryModal({
             {entries.length > 0 && (
               <button
                 type="button"
-                onClick={() => void onClearAll()}
-                className="inline-flex cursor-pointer items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-300 transition hover:border-rose-500/50 hover:bg-rose-950/50 hover:text-rose-200"
+                disabled={isMutating}
+                onClick={() => void handleClearAllClick()}
+                onBlur={() => setConfirmClearAll(false)}
+                className={`inline-flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  confirmClearAll
+                    ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-500'
+                    : 'border-slate-700 bg-slate-800 text-slate-300 hover:border-rose-500/50 hover:bg-rose-950/50 hover:text-rose-200'
+                }`}
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                <span>履歴を全削除</span>
+                <span>{confirmClearAll ? 'もう一度押して全削除' : '履歴を全削除'}</span>
               </button>
             )}
             <button
@@ -99,7 +150,7 @@ export function HistoryModal({
                           {entry.fileName}
                         </span>
                         <span className="text-[11px] text-slate-400">
-                          ({formatSize(entry.fileSizeBytes)} / {entry.pageCount}P)
+                          ({formatFileSize(entry.fileSizeBytes)} / {entry.pageCount}P)
                         </span>
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
@@ -122,8 +173,9 @@ export function HistoryModal({
                     </span>
                     <button
                       type="button"
-                      onClick={() => void onDeleteEntry(entry.id)}
-                      className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-rose-300"
+                      disabled={isMutating}
+                      onClick={() => void handleDelete(entry.id)}
+                      className="cursor-pointer rounded p-1 text-slate-500 transition hover:bg-slate-800 hover:text-rose-300 disabled:cursor-not-allowed disabled:opacity-40"
                       title="この履歴を削除"
                       aria-label={`${entry.fileName} の履歴を削除`}
                     >

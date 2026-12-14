@@ -254,7 +254,8 @@ export interface DetectedBarcode {
   usedArtworkPlates: BarcodePlateUsage[];
   quietZoneLeftMm?: number;
   quietZoneRightMm?: number;
-  quietZoneRequiredMm?: number;
+  quietZoneRequiredLeftMm?: number;
+  quietZoneRequiredRightMm?: number;
 }
 
 export interface PreflightIssue {
@@ -272,6 +273,8 @@ export interface PreflightIssue {
   /** フォントサイズ関連の指摘における基準 pt 値（pt / Q 切替表示用） */
   thresholdPt?: number;
   recommendation: string;
+  /** 検出バーコードへの参照 ID（バーコード指摘カードで詳細を展開表示する用） */
+  barcodeId?: string;
   /** MediaBox 原点基準のレンダリング座標系（pt, 左上原点） */
   bboxPt?: BoxRectPt;
 }

@@ -266,3 +266,87 @@ export async function createBarcodeIssuesPdf(): Promise<Uint8Array> {
     doc.destroy();
   }
 }
+
+/**
+ * チケット 08 向け追加フィクスチャ:
+ * 1. JAN/EAN-8（49123456、スミ単色・正常）
+ * 2. Code128（KENPAN-128、スミ単色・正常）
+ * 3. 明るい黄色系代替色の単一特色 1 版（PANTONE 109 C）JAN-13（4901234567894）— 1 版正常単色かつ 300 DPI で確実に検出されること
+ * 4. 右側バー直近 0.3mm に幅 0.3mm の細線枠（罫線）が密着した Code128 — 細線飛び越しバグが再発しないこと
+ */
+export async function createMultiFormatAndSpotBarcodePdf(): Promise<Uint8Array> {
+  const doc = new mupdf.PDFDocument();
+  try {
+    const mediaW = mmToPt(180);
+    const mediaH = mmToPt(160);
+    const csSpotYellow = doc.addObject([
+      'Separation',
+      'PANTONE 109 C',
+      'DeviceCMYK',
+      { FunctionType: 2, Domain: [0, 1], C0: [0, 0, 0, 0], C1: [0, 0.05, 1.0, 0], N: 1 },
+    ]);
+    const res = doc.addObject({
+      ColorSpace: { CSSY: csSpotYellow },
+    });
+
+    const ean8Ops = await renderBarcodePdfOps({
+      format: 'EAN8',
+      text: '49123456',
+      xMm: 25,
+      yMm: 115,
+      widthMm: 22.11,
+      heightMm: 18,
+      colorOp: '0 0 0 1 k',
+    });
+
+    const code128Ops = await renderBarcodePdfOps({
+      format: 'Code128',
+      text: 'KENPAN-128',
+      xMm: 80,
+      yMm: 115,
+      widthMm: 45,
+      heightMm: 16,
+      colorOp: '0 0 0 1 k',
+    });
+
+    const spotYellowJanOps = await renderBarcodePdfOps({
+      format: 'EAN13',
+      text: '4901234567894',
+      xMm: 25,
+      yMm: 65,
+      widthMm: 31.35,
+      heightMm: 20,
+      colorOp: '/CSSY cs 1.0 scn',
+    });
+
+    // 右端（x=116.35mm）の直近 1.5mm に幅 0.35mm の細い罫線枠が近接した JAN-13（規格右 7X = 2.31mm に対し不足）
+    const thinBorderJan = await renderBarcodePdfOps({
+      format: 'EAN13',
+      text: '4901234567825',
+      xMm: 85,
+      yMm: 65,
+      widthMm: 31.35,
+      heightMm: 20,
+      colorOp: '0 0 0 1 k',
+    });
+    const thinRightRule = `q 0 0 0 1 k ${mmToPt(117.85).toFixed(2)} ${mmToPt(63).toFixed(2)} ${mmToPt(0.35).toFixed(2)} ${mmToPt(24).toFixed(2)} re f Q`;
+
+    const content = [ean8Ops, code128Ops, spotYellowJanOps, thinBorderJan, thinRightRule].join(
+      '\n',
+    );
+
+    const pageObj = doc.addPage([0, 0, mediaW, mediaH], 0, res, content);
+    pageObj.put('TrimBox', [mmToPt(10), mmToPt(10), mmToPt(170), mmToPt(150)]);
+    pageObj.put('BleedBox', [mmToPt(7), mmToPt(7), mmToPt(173), mmToPt(153)]);
+    doc.insertPage(-1, pageObj);
+
+    const buf = doc.saveToBuffer('');
+    try {
+      return new Uint8Array(buf.asUint8Array());
+    } finally {
+      buf.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+}

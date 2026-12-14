@@ -15,6 +15,7 @@ export type WorkerRequest =
   | {
       id: number;
       type: 'inspect-and-render';
+      documentId: string;
       fileName: string;
       buffer: ArrayBuffer;
       declaredSizeBytes: number;
@@ -25,6 +26,11 @@ export type WorkerRequest =
   | {
       id: number;
       type: 're-inspect';
+      documentId: string;
+      /** Worker 内キャッシュが別ドキュメントだった場合に 1 パスで差し替える任意バッファ */
+      fileName?: string;
+      buffer?: ArrayBuffer;
+      declaredSizeBytes?: number;
       pageIndex: number;
       ruleConfig: PreflightRuleConfig;
       plateRoleOverrides: PlateRoleOverrides;
@@ -33,6 +39,7 @@ export type WorkerRequest =
   | {
       id: number;
       type: 'load-and-render';
+      documentId: string;
       fileName: string;
       buffer: ArrayBuffer;
       declaredSizeBytes: number;
@@ -43,6 +50,7 @@ export type WorkerRequest =
   | {
       id: number;
       type: 'render-page';
+      documentId: string;
       pageIndex: number;
       plates: PlateInfo[];
       targetDpi?: RenderResolutionDpi;

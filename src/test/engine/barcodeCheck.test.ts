@@ -4,7 +4,11 @@ import {
   inspectDocument,
   verifyBarcodeCheckDigit,
 } from '../../engine/preflightEngine';
-import { createBarcodeIssuesPdf, createCleanBarcodesPdf } from '../fixtures/barcodeFixtures';
+import {
+  createBarcodeIssuesPdf,
+  createCleanBarcodesPdf,
+  createMultiFormatAndSpotBarcodePdf,
+} from '../fixtures/barcodeFixtures';
 
 describe('チケット 08: バーコード印刷適性チェック（JAN/EAN・ITF・Code128・QR）', () => {
   it('正常単色 JAN-13（白版全面下引き付き）と正常サイズ QR コードをデコードし、誤検知ゼロで合格判定になる', async () => {
@@ -44,12 +48,13 @@ describe('チケット 08: バーコード印刷適性チェック（JAN/EAN・I
       ruleConfig: gravure.rules,
     });
 
-    // 1. 4 色掛け合わせ JAN-13（4901234567894）
+    // 1. 4 色掛け合わせ JAN-13（4901234567894）+ barcodeId 紐付け
     const multiPlate = result.issues.find(
       (i) => i.ruleId === 'barcode-multi-plate' && i.detail.includes('4901234567894'),
     );
     expect(multiPlate).toBeDefined();
     expect(multiPlate?.bboxPt).toBeDefined();
+    expect(multiPlate?.barcodeId).toBeDefined();
     expect(multiPlate?.detail).toContain('Cyan');
     expect(multiPlate?.detail).toContain('Black');
 
@@ -90,6 +95,46 @@ describe('チケット 08: バーコード印刷適性チェック（JAN/EAN・I
     expect(verifyBarcodeCheckDigit('EAN-8', '49123459', true)).toBe(false);
     expect(verifyBarcodeCheckDigit('ITF', '14901234567891', true)).toBe(true);
     expect(verifyBarcodeCheckDigit('ITF', '14901234567899', true)).toBe(false);
+    // 14/16/18 桁以外の任意偶数桁 ITF は固定チェックディジット対象外（null）
+    expect(verifyBarcodeCheckDigit('ITF', '1234567890', true)).toBeNull();
     expect(verifyBarcodeCheckDigit('Code128', 'KENPAN-128', true)).toBeNull();
+  });
+
+  it('JAN/EAN-8・Code128・明るい黄色系単一特色バーコードを検出し、バー直近の細い罫線枠もクワイエットゾーン不足として検出する', async () => {
+    const bytes = await createMultiFormatAndSpotBarcodePdf();
+    const gravure = BUILT_IN_PROFILES.find((p) => p.printMethod === 'gravure')!;
+    const result = await inspectDocument({
+      fileName: 'multi-format-spot-barcodes.pdf',
+      bytes,
+      ruleConfig: gravure.rules,
+    });
+
+    // 1. EAN-8 検出
+    const ean8 = result.barcodes.find((b) => b.format === 'EAN-8');
+    expect(ean8?.text).toBe('49123456');
+    expect(ean8?.checkDigitValid).toBe(true);
+
+    // 2. Code128 検出
+    const code128 = result.barcodes.find((b) => b.format === 'Code128' && b.text === 'KENPAN-128');
+    expect(code128).toBeDefined();
+    expect(code128?.checkDigitValid).toBeNull();
+
+    // 3. 明るい黄色系単一特色（PANTONE 109 C）JAN-13 が検出され、1 版単色として複数版誤検知しないこと
+    const spotJan = result.barcodes.find(
+      (b) => b.format === 'EAN-13' && b.text === '4901234567894',
+    );
+    expect(spotJan).toBeDefined();
+    expect(spotJan?.usedArtworkPlates).toHaveLength(1);
+    expect(spotJan?.usedArtworkPlates[0].plateName).toBe('PANTONE 109 C');
+    expect(
+      result.issues.some((i) => i.ruleId === 'barcode-multi-plate' && i.barcodeId === spotJan?.id),
+    ).toBe(false);
+
+    // 4. バー直近 1.5mm の細い罫線枠（幅 0.35mm）を飛び越さず右側クワイエットゾーン不足として検出すること
+    const thinQz = result.issues.find(
+      (i) => i.ruleId === 'barcode-quiet-zone-insufficient' && i.detail.includes('4901234567825'),
+    );
+    expect(thinQz).toBeDefined();
+    expect(thinQz?.title).toContain('右');
   });
 });

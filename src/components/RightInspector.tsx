@@ -26,6 +26,8 @@ interface RightInspectorProps {
   selectedIssueId: string | null;
   selectedBarcodeId: string | null;
   textUnitMode: TextUnitMode;
+  currentPageOnly: boolean;
+  onChangeCurrentPageOnly: (value: boolean) => void;
   onSelectIssue: (issue: PreflightIssue) => void;
   onSelectBarcode: (barcode: DetectedBarcode) => void;
 }
@@ -61,14 +63,28 @@ export function RightInspector({
   selectedIssueId,
   selectedBarcodeId,
   textUnitMode,
+  currentPageOnly,
+  onChangeCurrentPageOnly,
   onSelectIssue,
   onSelectBarcode,
 }: RightInspectorProps) {
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | IssueCategory>('all');
-  const [currentPageOnly, setCurrentPageOnly] = useState(false);
 
   const activePageNumber = activePageIndex + 1;
+
+  const barcodeById = useMemo(
+    () => new Map((document?.barcodes ?? []).map((b) => [b.id, b])),
+    [document],
+  );
+
+  const filteredBarcodes = useMemo(() => {
+    if (!document) return [];
+    if (categoryFilter !== 'all' && categoryFilter !== 'barcode') return [];
+    return document.barcodes.filter(
+      (bc) => !currentPageOnly || bc.pageNumber === activePageNumber,
+    );
+  }, [document, categoryFilter, currentPageOnly, activePageNumber]);
 
   const filteredIssues = useMemo(() => {
     if (!document || severityFilter === 'ok') return [];
@@ -204,7 +220,7 @@ export function RightInspector({
                   <input
                     type="checkbox"
                     checked={currentPageOnly}
-                    onChange={(e) => setCurrentPageOnly(e.target.checked)}
+                    onChange={(e) => onChangeCurrentPageOnly(e.target.checked)}
                     className="accent-sky-500"
                   />
                   <span>P.{activePageNumber} のみ</span>
@@ -215,7 +231,9 @@ export function RightInspector({
 
           {/* 指摘・OK チェック結果リスト */}
           <div className="flex-1 space-y-2 overflow-y-auto p-3 text-xs">
-            {filteredIssues.length === 0 && filteredPassedChecks.length === 0 ? (
+            {filteredIssues.length === 0 &&
+            filteredPassedChecks.length === 0 &&
+            filteredBarcodes.length === 0 ? (
               <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-4 text-center text-slate-400">
                 現在のフィルタ条件に一致する項目はありません。
               </div>
@@ -225,6 +243,9 @@ export function RightInspector({
                   const isSelected = issue.id === selectedIssueId;
                   const isError = issue.severity === 'error';
                   const isWarning = issue.severity === 'warning';
+                  const linkedBarcode = issue.barcodeId
+                    ? barcodeById.get(issue.barcodeId)
+                    : undefined;
                   const formattedMeasured =
                     issue.fontSizePt !== undefined
                       ? issue.ruleId === 'font-not-outlined' && issue.measuredValue
@@ -308,6 +329,29 @@ export function RightInspector({
                                   基準値: {formattedThreshold}
                                 </p>
                               )}
+                              {linkedBarcode && (
+                                <div className="space-y-1 rounded bg-slate-950/90 p-2 font-mono text-[10px] text-slate-300 ring-1 ring-slate-800">
+                                  <div>
+                                    種別 / 値: {linkedBarcode.format} / {linkedBarcode.text}
+                                  </div>
+                                  <div>
+                                    寸法:{' '}
+                                    {linkedBarcode.widthMm.toFixed(1)}×
+                                    {linkedBarcode.heightMm.toFixed(1)} mm
+                                    {linkedBarcode.magnification !== undefined
+                                      ? `（倍率 約 ${linkedBarcode.magnification.toFixed(2)} 倍）`
+                                      : ''}
+                                  </div>
+                                  <div>
+                                    使用版:{' '}
+                                    {linkedBarcode.usedArtworkPlates.length > 0
+                                      ? linkedBarcode.usedArtworkPlates
+                                          .map((p) => `${p.plateName} ${p.percent}%`)
+                                          .join(' + ')
+                                      : '絵柄版なし'}
+                                  </div>
+                                </div>
+                              )}
                               <div className="rounded bg-slate-900/90 p-2 text-slate-200 ring-1 ring-slate-700/80">
                                 <span className="font-semibold text-sky-300">修正ガイド: </span>
                                 {issue.recommendation}
@@ -338,16 +382,13 @@ export function RightInspector({
                 ))}
 
                 {/* 検出バーコード一覧サマリー */}
-                {document.barcodes.length > 0 &&
-                  (categoryFilter === 'all' || categoryFilter === 'barcode') && (
-                    <div className="mt-3 space-y-1.5 border-t border-slate-800 pt-3">
-                      <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
-                        <QrCode className="h-3.5 w-3.5 text-sky-400" />
-                        <span>検出バーコード一覧 ({document.barcodes.length})</span>
-                      </div>
-                      {document.barcodes
-                        .filter((bc) => !currentPageOnly || bc.pageNumber === activePageNumber)
-                        .map((bc) => {
+                {filteredBarcodes.length > 0 && (
+                  <div className="mt-3 space-y-1.5 border-t border-slate-800 pt-3">
+                    <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-300">
+                      <QrCode className="h-3.5 w-3.5 text-sky-400" />
+                      <span>検出バーコード一覧 ({filteredBarcodes.length})</span>
+                    </div>
+                    {filteredBarcodes.map((bc) => {
                           const isSelected = bc.id === selectedBarcodeId;
                           const isMulti = bc.usedArtworkPlates.length >= 2;
                           return (
@@ -404,8 +445,8 @@ export function RightInspector({
                             </button>
                           );
                         })}
-                    </div>
-                  )}
+                  </div>
+                )}
               </>
             )}
           </div>

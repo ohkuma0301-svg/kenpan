@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { FileUp, History, Layers, ShieldCheck, Sliders, Trash2, Type } from 'lucide-react';
 import { CheckProfile, DocumentInspectionResult } from '../engine/types';
+import { formatFileSize } from '../storage/sessionQueue';
 import { TextUnitMode } from './RightInspector';
 
 interface HeaderBarProps {
@@ -17,16 +18,6 @@ interface HeaderBarProps {
   onToggleTextUnitMode: () => void;
   onSelectFiles: (files: File[]) => void;
   onClearAllData: () => void;
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) {
-    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  }
-  if (bytes >= 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${bytes} B`;
 }
 
 export function HeaderBar({

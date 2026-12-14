@@ -34,16 +34,22 @@ export interface RenderPageOutput {
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
 
 export class PreflightWorkerClient {
-  private worker: Worker;
+  private worker: Worker | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingRequest<unknown>>();
 
   constructor() {
-    this.worker = new Worker(new URL('./preflight.worker.ts', import.meta.url), {
+    this.ensureWorker();
+  }
+
+  private ensureWorker(): Worker {
+    if (this.worker) return this.worker;
+
+    const worker = new Worker(new URL('./preflight.worker.ts', import.meta.url), {
       type: 'module',
     });
 
-    this.worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       const msg = event.data;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
@@ -83,7 +89,7 @@ export class PreflightWorkerClient {
       }
     };
 
-    this.worker.onerror = (err) => {
+    worker.onerror = (err) => {
       const failure = new PreflightError(
         'WORKER_ERROR',
         `検版エンジンのワーカーでエラーが発生しました: ${err.message}`,
@@ -94,6 +100,9 @@ export class PreflightWorkerClient {
       }
       this.pending.clear();
     };
+
+    this.worker = worker;
+    return worker;
   }
 
   private sendRequest<T>(
@@ -101,6 +110,7 @@ export class PreflightWorkerClient {
     transfer: Transferable[] = [],
     onProgress?: (progress: InspectionProgress) => void,
   ): Promise<T> {
+    const worker = this.ensureWorker();
     const id = this.nextId++;
     const request = { ...payload, id } as WorkerRequest;
     return new Promise<T>((resolve, reject) => {
@@ -109,11 +119,12 @@ export class PreflightWorkerClient {
         reject,
         onProgress,
       });
-      this.worker.postMessage(request, transfer);
+      worker.postMessage(request, transfer);
     });
   }
 
   async inspectAndRender(
+    documentId: string,
     file: File,
     ruleConfig: PreflightRuleConfig,
     onProgress?: (progress: InspectionProgress) => void,
@@ -124,6 +135,7 @@ export class PreflightWorkerClient {
     return this.sendRequest<InspectAndRenderOutput>(
       {
         type: 'inspect-and-render',
+        documentId,
         fileName: file.name,
         buffer,
         declaredSizeBytes: file.size,
@@ -136,27 +148,42 @@ export class PreflightWorkerClient {
     );
   }
 
-  reInspect(
+  async reInspect(
+    documentId: string,
     pageIndex: number,
     ruleConfig: PreflightRuleConfig,
     plateRoleOverrides: PlateRoleOverrides,
     onProgress?: (progress: InspectionProgress) => void,
     targetDpi?: RenderResolutionDpi,
+    fileIfReloadNeeded?: File,
   ): Promise<InspectAndRenderOutput> {
+    let buffer: ArrayBuffer | undefined;
+    const transfer: Transferable[] = [];
+    if (fileIfReloadNeeded) {
+      validateFileSize(fileIfReloadNeeded.size);
+      buffer = await fileIfReloadNeeded.arrayBuffer();
+      transfer.push(buffer);
+    }
+
     return this.sendRequest<InspectAndRenderOutput>(
       {
         type: 're-inspect',
+        documentId,
+        fileName: fileIfReloadNeeded?.name,
+        buffer,
+        declaredSizeBytes: fileIfReloadNeeded?.size,
         pageIndex,
         ruleConfig,
         plateRoleOverrides,
         targetDpi,
       },
-      [],
+      transfer,
       onProgress,
     );
   }
 
   async loadAndRender(
+    documentId: string,
     file: File,
     pageIndex: number,
     plates: PlateInfo[],
@@ -168,6 +195,7 @@ export class PreflightWorkerClient {
     return this.sendRequest<RenderPageOutput>(
       {
         type: 'load-and-render',
+        documentId,
         fileName: file.name,
         buffer,
         declaredSizeBytes: file.size,
@@ -181,6 +209,7 @@ export class PreflightWorkerClient {
   }
 
   renderPage(
+    documentId: string,
     pageIndex: number,
     plates: PlateInfo[],
     onProgress?: (progress: InspectionProgress) => void,
@@ -189,6 +218,7 @@ export class PreflightWorkerClient {
     return this.sendRequest<RenderPageOutput>(
       {
         type: 'render-page',
+        documentId,
         pageIndex,
         plates,
         targetDpi,
@@ -199,11 +229,23 @@ export class PreflightWorkerClient {
   }
 
   clearDocument(): Promise<void> {
+    if (!this.worker) return Promise.resolve();
     return this.sendRequest<void>({ type: 'clear-document' });
   }
 
   dispose(): void {
-    this.worker.terminate();
+    const cancelError = new PreflightError(
+      'WORKER_ERROR',
+      '検版ワーカーが終了したため処理を中断しました。',
+      '必要に応じて再度実行してください。',
+    );
+    for (const entry of this.pending.values()) {
+      entry.reject(cancelError);
+    }
     this.pending.clear();
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
   }
 }

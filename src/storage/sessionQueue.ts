@@ -54,6 +54,7 @@ export function createFileQueueItem(file: File, nowMs = Date.now()): FileQueueIt
 
 /**
  * 投入・最終アクセスから TTL（既定 24 時間）を超過したキュー項目の ID 一覧を返す。
+ * 実行中（inspecting）の項目は処理破壊を防ぐため対象から除外する。
  */
 export function findExpiredQueueItemIds(
   items: readonly FileQueueItem[],
@@ -61,28 +62,30 @@ export function findExpiredQueueItemIds(
   ttlMs = AUTO_PURGE_TTL_MS,
 ): string[] {
   return items
-    .filter((item) => nowMs - item.lastAccessedAtMs >= ttlMs)
+    .filter((item) => item.status !== 'inspecting' && nowMs - item.lastAccessedAtMs >= ttlMs)
     .map((item) => item.id);
 }
 
 /**
- * 指定 ID（未指定時は全件）のキュー項目を破棄し、元ファイルおよびサムネイル参照を確実に解除する。
+ * 指定 ID（未指定時は全件）を除外した新しい配列を返す（React 状態の不変性を保つ）。
  */
 export function purgeQueueItems(
   items: readonly FileQueueItem[],
   targetIds?: ReadonlySet<string>,
 ): FileQueueItem[] {
-  const remaining: FileQueueItem[] = [];
+  if (!targetIds) return [];
+  return items.filter((item) => !targetIds.has(item.id));
+}
+
+/**
+ * 状態から切り離された項目・タブ終了時のメモリ参照を明示的に手放す。
+ */
+export function releaseQueueItemReferences(items: readonly FileQueueItem[]): void {
   for (const item of items) {
-    if (!targetIds || targetIds.has(item.id)) {
-      item.file = null;
-      item.thumbnails = undefined;
-      item.result = undefined;
-      continue;
-    }
-    remaining.push(item);
+    item.file = null;
+    item.thumbnails = undefined;
+    item.result = undefined;
   }
-  return remaining;
 }
 
 /**
@@ -110,4 +113,14 @@ export function buildPageBadgeSummaries(result: DocumentInspectionResult): PageB
     });
   }
   return summaries;
+}
+
+export function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
 }

@@ -42,10 +42,21 @@ import {
   createFileQueueItem,
   findExpiredQueueItemIds,
   purgeQueueItems,
+  releaseQueueItemReferences,
 } from './storage/sessionQueue';
 import { PreflightWorkerClient } from './worker/preflightClient';
 
 const AUTO_PURGE_CHECK_INTERVAL_MS = 60_000;
+
+function toPreflightError(err: unknown, fallbackMessage: string): PreflightError {
+  if (err instanceof PreflightError) return err;
+  const detail = err instanceof Error ? err.message : String(err);
+  return new PreflightError(
+    'WORKER_ERROR',
+    `${fallbackMessage}${detail ? ` (${detail})` : ''}`,
+    'ファイル形式や権限をご確認のうえ、もう一度お試しください。',
+  );
+}
 
 export function App() {
   const clientRef = useRef<PreflightWorkerClient | null>(null);
@@ -53,6 +64,11 @@ export function App() {
   const activeQueueIdRef = useRef<string | null>(null);
   const workerLoadedQueueIdRef = useRef<string | null>(null);
   const isQueueProcessingRef = useRef(false);
+  /** 即時削除のたびにインクリメントし、旧世代の進行中レスポンスを破棄する */
+  const sessionGenRef = useRef(0);
+  /** ファイル切替・ページ切替・再検査の競合で古い応答を破棄するための単調増加シーケンス */
+  const viewRequestSeqRef = useRef(0);
+  const rootDragCounterRef = useRef(0);
 
   const [customProfiles, setCustomProfiles] = useState<CheckProfile[]>([]);
   const [activeProfileId, setActiveProfileId] = useState<string>(
@@ -76,12 +92,14 @@ export function App() {
   const [renderDpi, setRenderDpi] = useState<RenderResolutionDpi>(150);
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [selectedBarcodeId, setSelectedBarcodeId] = useState<string | null>(null);
+  const [currentPageOnly, setCurrentPageOnly] = useState(false);
   const [focusRequestSeq, setFocusRequestSeq] = useState(0);
   const [textUnitMode, setTextUnitMode] = useState<TextUnitMode>('pt');
   const [isLoading, setIsLoading] = useState(false);
   const [progress, setProgress] = useState<InspectionProgress | null>(null);
   const [error, setError] = useState<PreflightError | null>(null);
   const [purgeNotice, setPurgeNotice] = useState<string | null>(null);
+  const [isRootDragOver, setIsRootDragOver] = useState(false);
 
   queueItemsRef.current = queueItems;
   activeQueueIdRef.current = activeQueueId;
@@ -117,28 +135,31 @@ export function App() {
     setRenderDpi(150);
     setSelectedIssueId(null);
     setSelectedBarcodeId(null);
+    setCurrentPageOnly(false);
     setActivePageIndex(0);
   }, []);
 
-  // Worker 初期化＆タブ終了時の確実なメモリ破棄
+  // Worker 初期化＆タブ終了時の確実なメモリ破棄（bfcache 保存時は終了しない）
   useEffect(() => {
     const client = new PreflightWorkerClient();
     clientRef.current = client;
 
-    const handlePageExit = () => {
-      purgeQueueItems(queueItemsRef.current);
+    const handlePageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) return;
+      releaseQueueItemReferences(queueItemsRef.current);
       queueItemsRef.current = [];
       workerLoadedQueueIdRef.current = null;
       client.dispose();
     };
 
-    window.addEventListener('beforeunload', handlePageExit);
-    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('pagehide', handlePageHide);
 
     return () => {
-      window.removeEventListener('beforeunload', handlePageExit);
-      window.removeEventListener('pagehide', handlePageExit);
-      handlePageExit();
+      window.removeEventListener('pagehide', handlePageHide);
+      releaseQueueItemReferences(queueItemsRef.current);
+      queueItemsRef.current = [];
+      workerLoadedQueueIdRef.current = null;
+      client.dispose();
       clientRef.current = null;
     };
   }, []);
@@ -155,6 +176,106 @@ export function App() {
     void loadInspectionHistory().then(setHistoryEntries);
   }, []);
 
+  const handleSelectQueueItem = useCallback(
+    async (id: string) => {
+      const target = queueItemsRef.current.find((q) => q.id === id);
+      if (!target) return;
+
+      const reqSeq = ++viewRequestSeqRef.current;
+      const gen = sessionGenRef.current;
+
+      setActiveQueueId(id);
+      setSelectedIssueId(null);
+      setSelectedBarcodeId(null);
+      setCurrentPageOnly(false);
+      setActivePageIndex(0);
+      setRenderDpi(150);
+      setDisplayMode('normal');
+      setHalftonePlateFilter(null);
+      setWhiteDisplayMode('normal');
+
+      setQueueItems((prev) =>
+        prev.map((q) => (q.id === id ? { ...q, lastAccessedAtMs: Date.now() } : q)),
+      );
+
+      if (target.status === 'error') {
+        setRenderedPage(null);
+        setSeparations(null);
+        setVisiblePlateIds(new Set());
+        setIsLoading(false);
+        setProgress(null);
+        setError(target.error ?? null);
+        return;
+      }
+
+      if (target.status === 'inspecting' || target.status === 'queued') {
+        setRenderedPage(null);
+        setSeparations(null);
+        setVisiblePlateIds(new Set());
+        setError(null);
+        setIsLoading(target.status === 'inspecting');
+        setProgress(
+          target.status === 'inspecting'
+            ? {
+                stage: 'analyzing-pages',
+                message: `${target.fileName} を解析しています...`,
+                percent: 40,
+              }
+            : null,
+        );
+        return;
+      }
+
+      if (!target.result || !target.file) {
+        setRenderedPage(null);
+        setSeparations(null);
+        setError(null);
+        return;
+      }
+
+      setError(null);
+      setVisiblePlateIds(new Set(target.result.plates.map((p) => p.id)));
+
+      const client = clientRef.current;
+      if (!client) return;
+
+      setIsLoading(true);
+      try {
+        workerLoadedQueueIdRef.current = null;
+        const { rendered, separations: sepData } = await client.loadAndRender(
+          target.id,
+          target.file,
+          0,
+          target.result.plates,
+          (p) => {
+            if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+              setProgress(p);
+            }
+          },
+          150,
+        );
+        if (sessionGenRef.current !== gen) return;
+        workerLoadedQueueIdRef.current = target.id;
+        if (viewRequestSeqRef.current !== reqSeq || activeQueueIdRef.current !== target.id) {
+          return;
+        }
+        setRenderedPage(rendered);
+        setSeparations(sepData);
+      } catch (err) {
+        workerLoadedQueueIdRef.current = null;
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setError(toPreflightError(err, 'ファイルの表示切り替え中にエラーが発生しました'));
+        }
+      } finally {
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setIsLoading(false);
+          setProgress(null);
+        }
+      }
+    },
+    [],
+  );
+
   // 24 時間経過したメモリ上データの自動破棄タイマー
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -166,15 +287,24 @@ export function App() {
       if (expiredIds.length === 0) return;
 
       const expiredSet = new Set(expiredIds);
+      const expiredItems = queueItemsRef.current.filter((item) => expiredSet.has(item.id));
       const remaining = purgeQueueItems(queueItemsRef.current, expiredSet);
       setQueueItems(remaining);
+      releaseQueueItemReferences(expiredItems);
 
-      if (activeQueueIdRef.current && expiredSet.has(activeQueueIdRef.current)) {
-        const nextActive = remaining[0]?.id ?? null;
-        setActiveQueueId(nextActive);
-        resetPreviewDisplayState();
+      // Worker キャッシュに載っていたのが期限切れファイルなら非アクティブでも確実に解放する
+      if (workerLoadedQueueIdRef.current && expiredSet.has(workerLoadedQueueIdRef.current)) {
         workerLoadedQueueIdRef.current = null;
         void clientRef.current?.clearDocument().catch(() => {});
+      }
+
+      if (activeQueueIdRef.current && expiredSet.has(activeQueueIdRef.current)) {
+        if (remaining.length > 0) {
+          void handleSelectQueueItem(remaining[0].id);
+        } else {
+          setActiveQueueId(null);
+          resetPreviewDisplayState();
+        }
       }
 
       setPurgeNotice(
@@ -183,36 +313,11 @@ export function App() {
     }, AUTO_PURGE_CHECK_INTERVAL_MS);
 
     return () => window.clearInterval(timer);
-  }, [resetPreviewDisplayState]);
-
-  const ensureWorkerDocumentLoaded = useCallback(
-    async (
-      item: FileQueueItem,
-      pageIndex: number,
-      targetDpi: RenderResolutionDpi = 150,
-    ): Promise<boolean> => {
-      const client = clientRef.current;
-      if (!client || !item.file || !item.result) return false;
-      if (workerLoadedQueueIdRef.current === item.id) return true;
-
-      const { rendered, separations: sepData } = await client.loadAndRender(
-        item.file,
-        pageIndex,
-        item.result.plates,
-        (p) => setProgress(p),
-        targetDpi,
-      );
-      workerLoadedQueueIdRef.current = item.id;
-      setRenderedPage(rendered);
-      setSeparations(sepData);
-      return true;
-    },
-    [],
-  );
+  }, [handleSelectQueueItem, resetPreviewDisplayState]);
 
   // キュー直列自動処理（WASM メモリ保護のため 1 件ずつ順次解析）
   useEffect(() => {
-    const nextQueued = queueItems.find((item) => item.status === 'queued');
+    const nextQueued = queueItems.find((item) => item.status === 'queued' && item.file !== null);
     if (!nextQueued || isQueueProcessingRef.current) return;
 
     const client = clientRef.current;
@@ -222,14 +327,14 @@ export function App() {
     const itemId = nextQueued.id;
     const file = nextQueued.file;
     const profileSnapshot = activeProfileRef.current;
+    const startedGen = sessionGenRef.current;
 
     const processOne = async () => {
       setQueueItems((prev) =>
         prev.map((q) => (q.id === itemId ? { ...q, status: 'inspecting', error: undefined } : q)),
       );
 
-      const isActiveTarget = activeQueueIdRef.current === itemId;
-      if (isActiveTarget) {
+      if (activeQueueIdRef.current === itemId) {
         setIsLoading(true);
         setError(null);
         setSelectedIssueId(null);
@@ -242,17 +347,35 @@ export function App() {
       }
 
       try {
+        // Worker 側の cachedDoc が上書きされる前に ID 同期を一旦解除
+        workerLoadedQueueIdRef.current = null;
+
         const { result, rendered, separations: sepData, thumbnails } =
           await client.inspectAndRender(
+            itemId,
             file,
             profileSnapshot.rules,
             (p) => {
-              if (activeQueueIdRef.current === itemId) {
+              if (sessionGenRef.current === startedGen && activeQueueIdRef.current === itemId) {
                 setProgress(p);
               }
             },
             150,
           );
+
+        // 実行中に即時削除が押された場合は結果・履歴・キャッシュをすべて破棄する
+        if (sessionGenRef.current !== startedGen) {
+          workerLoadedQueueIdRef.current = null;
+          await client.clearDocument().catch(() => {});
+          return;
+        }
+
+        // キューから個別削除済みでないか確認
+        if (!queueItemsRef.current.some((q) => q.id === itemId)) {
+          workerLoadedQueueIdRef.current = null;
+          await client.clearDocument().catch(() => {});
+          return;
+        }
 
         workerLoadedQueueIdRef.current = itemId;
 
@@ -288,14 +411,10 @@ export function App() {
           setError(null);
         }
       } catch (err) {
-        const pfErr =
-          err instanceof PreflightError
-            ? err
-            : new PreflightError(
-                'WORKER_ERROR',
-                'ファイルの読み込み中に予期しないエラーが発生しました。',
-                'ファイル形式とサイズをご確認のうえ、もう一度お試しください。',
-              );
+        workerLoadedQueueIdRef.current = null;
+        if (sessionGenRef.current !== startedGen) return;
+
+        const pfErr = toPreflightError(err, 'ファイルの読み込み中に予期しないエラーが発生しました');
 
         setQueueItems((prev) =>
           prev.map((q) => (q.id === itemId ? { ...q, status: 'error', error: pfErr } : q)),
@@ -306,7 +425,7 @@ export function App() {
           setError(pfErr);
         }
       } finally {
-        if (activeQueueIdRef.current === itemId) {
+        if (sessionGenRef.current === startedGen && activeQueueIdRef.current === itemId) {
           setIsLoading(false);
           setProgress(null);
         }
@@ -329,69 +448,12 @@ export function App() {
     }
   }, []);
 
-  const handleSelectQueueItem = useCallback(
-    async (id: string) => {
-      const target = queueItemsRef.current.find((q) => q.id === id);
-      if (!target) return;
-
-      setActiveQueueId(id);
-      setSelectedIssueId(null);
-      setSelectedBarcodeId(null);
-      setActivePageIndex(0);
-      setRenderDpi(150);
-      setDisplayMode('normal');
-      setHalftonePlateFilter(null);
-      setWhiteDisplayMode('normal');
-
-      setQueueItems((prev) =>
-        prev.map((q) => (q.id === id ? { ...q, lastAccessedAtMs: Date.now() } : q)),
-      );
-
-      if (target.status === 'error') {
-        setRenderedPage(null);
-        setSeparations(null);
-        setVisiblePlateIds(new Set());
-        setError(target.error ?? null);
-        return;
-      }
-
-      if (target.status !== 'done' || !target.result || !target.file) {
-        setError(null);
-        return;
-      }
-
-      setError(null);
-      setVisiblePlateIds(new Set(target.result.plates.map((p) => p.id)));
-
-      const client = clientRef.current;
-      if (!client) return;
-
-      setIsLoading(true);
-      try {
-        const { rendered, separations: sepData } = await client.loadAndRender(
-          target.file,
-          0,
-          target.result.plates,
-          (p) => setProgress(p),
-          150,
-        );
-        workerLoadedQueueIdRef.current = target.id;
-        setRenderedPage(rendered);
-        setSeparations(sepData);
-      } catch (err) {
-        if (err instanceof PreflightError) setError(err);
-      } finally {
-        setIsLoading(false);
-        setProgress(null);
-      }
-    },
-    [],
-  );
-
   const handleRemoveQueueItem = useCallback(
     async (id: string) => {
+      const removed = queueItemsRef.current.filter((q) => q.id === id);
       const remaining = purgeQueueItems(queueItemsRef.current, new Set([id]));
       setQueueItems(remaining);
+      releaseQueueItemReferences(removed);
 
       if (workerLoadedQueueIdRef.current === id) {
         workerLoadedQueueIdRef.current = null;
@@ -412,17 +474,22 @@ export function App() {
   );
 
   const handleClearAllData = useCallback(async () => {
-    const client = clientRef.current;
-    if (client) {
-      await client.clearDocument().catch(() => {});
-    }
-    purgeQueueItems(queueItemsRef.current);
+    sessionGenRef.current += 1;
+    viewRequestSeqRef.current += 1;
+    const prevItems = queueItemsRef.current;
     setQueueItems([]);
     setActiveQueueId(null);
     workerLoadedQueueIdRef.current = null;
     resetPreviewDisplayState();
     setError(null);
     setProgress(null);
+    setIsLoading(false);
+    releaseQueueItemReferences(prevItems);
+
+    const client = clientRef.current;
+    if (client) {
+      await client.clearDocument().catch(() => {});
+    }
     setPurgeNotice('元ファイルデータ・キュー・プレビュー画像をメモリから即時削除しました。');
   }, [resetPreviewDisplayState]);
 
@@ -432,22 +499,45 @@ export function App() {
       overrides: PlateRoleOverrides,
       pageIndex: number,
       targetDpi: RenderResolutionDpi = renderDpi,
-    ) => {
+    ): Promise<boolean> => {
       const client = clientRef.current;
       const currentItem = queueItemsRef.current.find((q) => q.id === activeQueueIdRef.current);
-      if (!client || !currentItem || currentItem.status !== 'done' || !currentItem.file) return;
+      if (!client || !currentItem || currentItem.status !== 'done' || !currentItem.file) {
+        return false;
+      }
+
+      const reqSeq = ++viewRequestSeqRef.current;
+      const gen = sessionGenRef.current;
 
       setIsLoading(true);
       setError(null);
       try {
-        await ensureWorkerDocumentLoaded(currentItem, pageIndex, targetDpi);
+        // Worker 内のドキュメントが別ファイルだった場合は buffer 同梱で 1 パス差し替え（2 重レンダリングなし）
+        const fileIfReloadNeeded =
+          workerLoadedQueueIdRef.current !== currentItem.id ? currentItem.file : undefined;
+        if (fileIfReloadNeeded) {
+          workerLoadedQueueIdRef.current = null;
+        }
+
         const { result, rendered, separations: sepData } = await client.reInspect(
+          currentItem.id,
           pageIndex,
           profile.rules,
           overrides,
-          (p) => setProgress(p),
+          (p) => {
+            if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+              setProgress(p);
+            }
+          },
           targetDpi,
+          fileIfReloadNeeded,
         );
+
+        if (sessionGenRef.current !== gen) return false;
+        workerLoadedQueueIdRef.current = currentItem.id;
+        if (viewRequestSeqRef.current !== reqSeq || activeQueueIdRef.current !== currentItem.id) {
+          return false;
+        }
 
         setQueueItems((prev) =>
           prev.map((q) =>
@@ -476,16 +566,20 @@ export function App() {
         if (!result.plates.some((p) => p.role === 'white')) {
           setWhiteDisplayMode('normal');
         }
+        return true;
       } catch (err) {
-        if (err instanceof PreflightError) {
-          setError(err);
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setError(toPreflightError(err, '再検査中にエラーが発生しました'));
         }
+        return false;
       } finally {
-        setIsLoading(false);
-        setProgress(null);
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setIsLoading(false);
+          setProgress(null);
+        }
       }
     },
-    [renderDpi, ensureWorkerDocumentLoaded],
+    [renderDpi],
   );
 
   const handleSelectProfile = useCallback(
@@ -546,50 +640,108 @@ export function App() {
     setCustomProfiles((prev) => [...prev, ...imported]);
   }, []);
 
-  const handleChangePage = useCallback(
-    async (pageIndex: number) => {
+  const changePageInternal = useCallback(
+    async (pageIndex: number, resetSelectionAndFilter: boolean) => {
       const client = clientRef.current;
       const currentItem = queueItemsRef.current.find((q) => q.id === activeQueueIdRef.current);
       if (!client || !currentItem || !currentItem.result || !currentItem.file) return;
+
+      const reqSeq = ++viewRequestSeqRef.current;
+      const gen = sessionGenRef.current;
+
+      if (resetSelectionAndFilter) {
+        setSelectedIssueId(null);
+        setSelectedBarcodeId(null);
+        if (currentItem.result.pageCount > 1) {
+          setCurrentPageOnly(true);
+        }
+      }
 
       setIsLoading(true);
       setError(null);
       try {
         // ページ切替時はメモリ保護のため標準 150 DPI へ戻す（300 DPI は表示中ページのみ適用）
+        let rendered: RenderedPageImage;
+        let sepData: PageSeparationData;
         if (workerLoadedQueueIdRef.current !== currentItem.id) {
-          await ensureWorkerDocumentLoaded(currentItem, pageIndex, 150);
-        } else {
-          const { rendered, separations: sepData } = await client.renderPage(
+          workerLoadedQueueIdRef.current = null;
+          const out = await client.loadAndRender(
+            currentItem.id,
+            currentItem.file,
             pageIndex,
             currentItem.result.plates,
-            (p) => setProgress(p),
+            (p) => {
+              if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+                setProgress(p);
+              }
+            },
             150,
           );
-          setRenderedPage(rendered);
-          setSeparations(sepData);
+          if (sessionGenRef.current !== gen) return;
+          workerLoadedQueueIdRef.current = currentItem.id;
+          rendered = out.rendered;
+          sepData = out.separations;
+        } else {
+          const out = await client.renderPage(
+            currentItem.id,
+            pageIndex,
+            currentItem.result.plates,
+            (p) => {
+              if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+                setProgress(p);
+              }
+            },
+            150,
+          );
+          rendered = out.rendered;
+          sepData = out.separations;
         }
+
+        if (
+          sessionGenRef.current !== gen ||
+          viewRequestSeqRef.current !== reqSeq ||
+          activeQueueIdRef.current !== currentItem.id
+        ) {
+          return;
+        }
+
+        setRenderedPage(rendered);
+        setSeparations(sepData);
         setActivePageIndex(pageIndex);
         setRenderDpi(150);
         setQueueItems((prev) =>
           prev.map((q) => (q.id === currentItem.id ? { ...q, lastAccessedAtMs: Date.now() } : q)),
         );
       } catch (err) {
-        if (err instanceof PreflightError) {
-          setError(err);
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setError(toPreflightError(err, 'ページの切り替え中にエラーが発生しました'));
         }
       } finally {
-        setIsLoading(false);
-        setProgress(null);
+        if (viewRequestSeqRef.current === reqSeq && sessionGenRef.current === gen) {
+          setIsLoading(false);
+          setProgress(null);
+        }
       }
     },
-    [ensureWorkerDocumentLoaded],
+    [],
+  );
+
+  const handleChangePageFromSidebar = useCallback(
+    (pageIndex: number) => {
+      void changePageInternal(pageIndex, true);
+    },
+    [changePageInternal],
   );
 
   const handleChangeRenderDpi = useCallback(
-    (nextDpi: RenderResolutionDpi) => {
-      setRenderDpi(nextDpi);
-      if (documentResult) {
-        void runReInspect(activeProfile, plateRoleOverrides, activePageIndex, nextDpi);
+    async (nextDpi: RenderResolutionDpi) => {
+      if (!documentResult) {
+        setRenderDpi(nextDpi);
+        return;
+      }
+      const ok = await runReInspect(activeProfile, plateRoleOverrides, activePageIndex, nextDpi);
+      if (ok) {
+        setRenderDpi(nextDpi);
       }
     },
     [documentResult, activeProfile, plateRoleOverrides, activePageIndex, runReInspect],
@@ -641,11 +793,11 @@ export function App() {
       setSelectedIssueId(issue.id);
       const targetIndex = issue.pageNumber - 1;
       if (documentResult && targetIndex !== activePageIndex && targetIndex >= 0) {
-        await handleChangePage(targetIndex);
+        await changePageInternal(targetIndex, false);
       }
       setFocusRequestSeq((seq) => seq + 1);
     },
-    [documentResult, activePageIndex, handleChangePage],
+    [documentResult, activePageIndex, changePageInternal],
   );
 
   const handleSelectBarcode = useCallback(
@@ -654,22 +806,58 @@ export function App() {
       setSelectedBarcodeId(barcode.id);
       const targetIndex = barcode.pageNumber - 1;
       if (documentResult && targetIndex !== activePageIndex && targetIndex >= 0) {
-        await handleChangePage(targetIndex);
+        await changePageInternal(targetIndex, false);
       }
       setFocusRequestSeq((seq) => seq + 1);
     },
-    [documentResult, activePageIndex, handleChangePage],
+    [documentResult, activePageIndex, changePageInternal],
   );
 
   const handleDeleteHistoryEntry = useCallback(async (id: string) => {
-    await deleteInspectionHistoryEntry(id);
-    setHistoryEntries((prev) => prev.filter((e) => e.id !== id));
+    const ok = await deleteInspectionHistoryEntry(id);
+    if (ok) {
+      setHistoryEntries((prev) => prev.filter((e) => e.id !== id));
+    }
   }, []);
 
   const handleClearAllHistory = useCallback(async () => {
-    await clearInspectionHistory();
-    setHistoryEntries([]);
+    const ok = await clearInspectionHistory();
+    if (ok) {
+      setHistoryEntries([]);
+    }
   }, []);
+
+  // 画面全体（ヘッダー・キューバー・サイドバー含む）でのファイル D&D 受け付け
+  const handleRootDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    rootDragCounterRef.current += 1;
+    setIsRootDragOver(true);
+  };
+
+  const handleRootDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+  };
+
+  const handleRootDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    rootDragCounterRef.current = Math.max(0, rootDragCounterRef.current - 1);
+    if (rootDragCounterRef.current === 0) {
+      setIsRootDragOver(false);
+    }
+  };
+
+  const handleRootDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    rootDragCounterRef.current = 0;
+    setIsRootDragOver(false);
+    const files = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      handleSelectFiles(files);
+    }
+  };
 
   const activePageGeometry = documentResult?.pages[activePageIndex] ?? null;
 
@@ -690,7 +878,13 @@ export function App() {
   }, [documentResult, selectedBarcodeId]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100">
+    <div
+      className="flex h-screen w-screen flex-col overflow-hidden bg-slate-950 text-slate-100"
+      onDragEnter={handleRootDragEnter}
+      onDragOver={handleRootDragOver}
+      onDragLeave={handleRootDragLeave}
+      onDrop={handleRootDrop}
+    >
       <HeaderBar
         document={documentResult}
         profiles={allProfiles}
@@ -740,7 +934,7 @@ export function App() {
           displayMode={displayMode}
           halftonePlateFilter={halftonePlateFilter}
           renderDpi={renderDpi}
-          onChangePage={handleChangePage}
+          onChangePage={handleChangePageFromSidebar}
           onTogglePlate={handleTogglePlate}
           onSetAllVisible={handleSetAllVisible}
           onSetArtworkOnly={handleSetArtworkOnly}
@@ -767,6 +961,7 @@ export function App() {
           isLoading={isLoading}
           progress={progress}
           error={error}
+          externalDragOver={isRootDragOver}
           onDropFiles={handleSelectFiles}
         />
         <RightInspector
@@ -775,6 +970,8 @@ export function App() {
           selectedIssueId={selectedIssueId}
           selectedBarcodeId={selectedBarcodeId}
           textUnitMode={textUnitMode}
+          currentPageOnly={currentPageOnly}
+          onChangeCurrentPageOnly={setCurrentPageOnly}
           onSelectIssue={handleSelectIssue}
           onSelectBarcode={handleSelectBarcode}
         />
