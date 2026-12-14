@@ -10,11 +10,86 @@ import {
   PreflightRuleConfig,
 } from './types';
 
+const MIN_TAC_OVER_PIXELS = 4;
+const MIN_HALFTONE_CLUSTER_PIXELS = 8;
+const MIN_HARD_EDGE_PIXELS = 6;
+const BASE_DPI_FOR_EDGE_SCAN = 150;
+const MAX_GRADIENT_RISE_DELTA_RAW = 110;
+
 interface PixelBounds {
   x0: number;
   y0: number;
   x1: number;
   y1: number;
+}
+
+interface PixelBboxTracker {
+  count: number;
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  add(x: number, y: number): void;
+  toPtBox(ptPerPxX: number, ptPerPxY: number): BoxRectPt;
+}
+
+function createPixelBboxTracker(width: number, height: number): PixelBboxTracker {
+  return {
+    count: 0,
+    minX: width,
+    minY: height,
+    maxX: 0,
+    maxY: 0,
+    add(x: number, y: number) {
+      this.count += 1;
+      if (x < this.minX) this.minX = x;
+      if (y < this.minY) this.minY = y;
+      if (x > this.maxX) this.maxX = x;
+      if (y > this.maxY) this.maxY = y;
+    },
+    toPtBox(ptPerPxX: number, ptPerPxY: number): BoxRectPt {
+      return {
+        x0: this.minX * ptPerPxX,
+        y0: this.minY * ptPerPxY,
+        x1: (this.maxX + 1) * ptPerPxX,
+        y1: (this.maxY + 1) * ptPerPxY,
+      };
+    },
+  };
+}
+
+interface HalftoneRawThresholds {
+  minHlRaw: number;
+  maxShRaw: number;
+  edgeMinRaw: number;
+  edgeMaxRaw: number;
+  edgeScanStep: number;
+  edgeScanMaxDist: number;
+}
+
+function computeHalftoneThresholds(
+  ruleConfig: PreflightRuleConfig,
+  effectiveDpi: number,
+): HalftoneRawThresholds {
+  const dpiScale = Math.max(0.5, effectiveDpi / BASE_DPI_FOR_EDGE_SCAN);
+  return {
+    minHlRaw: Math.max(1, Math.round((ruleConfig.minHighlightDotPercent / 100) * 255)),
+    maxShRaw: Math.min(254, Math.round((ruleConfig.maxShadowDotPercent / 100) * 255)),
+    edgeMinRaw: Math.max(2, Math.round(((ruleConfig.minHighlightDotPercent * 0.5) / 100) * 255)),
+    edgeMaxRaw: Math.min(85, Math.round(((ruleConfig.minHighlightDotPercent + 10) / 100) * 255)),
+    edgeScanStep: Math.max(2, Math.round(2 * dpiScale)),
+    edgeScanMaxDist: Math.max(16, Math.round(24 * dpiScale)),
+  };
+}
+
+function computeTacLimitRaw(ruleConfig: PreflightRuleConfig): {
+  limitRaw: number;
+  warnRaw: number;
+} {
+  // 解析判定とヒートマップ可視化で完全に同一の閾値式を使用する
+  const limitRaw = ((ruleConfig.maxTacPercent + 0.5) / 100) * 255;
+  const warnRaw = (ruleConfig.maxTacPercent * 0.85 * 255) / 100;
+  return { limitRaw, warnRaw };
 }
 
 function getInspectionPixelBounds(
@@ -40,26 +115,10 @@ function getInspectionPixelBounds(
   };
 }
 
-function pixelRectToPt(
-  minX: number,
-  minY: number,
-  maxX: number,
-  maxY: number,
-  ptPerPxX: number,
-  ptPerPxY: number,
-): BoxRectPt {
-  return {
-    x0: minX * ptPerPxX,
-    y0: minY * ptPerPxY,
-    x1: (maxX + 1) * ptPerPxX,
-    y1: (maxY + 1) * ptPerPxY,
-  };
-}
-
 function getArtworkChannels(
   sepData: PageSeparationData,
   plates: PlateInfo[],
-  targetPlateId?: string,
+  targetPlateId?: string | null,
 ): Array<{ plate: PlateInfo; data: Uint8Array }> {
   const plateById = new Map(plates.map((p) => [p.id, p]));
   const result: Array<{ plate: PlateInfo; data: Uint8Array }> = [];
@@ -72,9 +131,46 @@ function getArtworkChannels(
   return result;
 }
 
+function countFourNeighborsInRange(
+  data: Uint8Array,
+  width: number,
+  bounds: PixelBounds,
+  x: number,
+  y: number,
+  idx: number,
+  minInclusive: number,
+  maxInclusive: number,
+): number {
+  let neighbors = 0;
+  if (x > bounds.x0 && data[idx - 1] >= minInclusive && data[idx - 1] <= maxInclusive) {
+    neighbors += 1;
+  }
+  if (x < bounds.x1 && data[idx + 1] >= minInclusive && data[idx + 1] <= maxInclusive) {
+    neighbors += 1;
+  }
+  if (y > bounds.y0 && data[idx - width] >= minInclusive && data[idx - width] <= maxInclusive) {
+    neighbors += 1;
+  }
+  if (y < bounds.y1 && data[idx + width] >= minInclusive && data[idx + width] <= maxInclusive) {
+    neighbors += 1;
+  }
+  return neighbors;
+}
+
+const EIGHT_DIRS: ReadonlyArray<[number, number]> = [
+  [1, 0],
+  [-1, 0],
+  [0, 1],
+  [0, -1],
+  [1, 1],
+  [-1, -1],
+  [1, -1],
+  [-1, 1],
+];
+
 /**
- * 4 方向のいずれかで 0% 空白に接し、逆方向の内側に向けて階調が濃くなっている
- * 「グラデーション 0% 落ち（ハードエッジ）」境界ピクセルかを判定する。
+ * 8 方向のいずれかで 0% 空白に接し、逆方向の内側に向けて 2 段階以上の連続階調上昇がある
+ * 「グラデーション 0% 落ち（ハードエッジ）」境界ピクセルかを判定する（DPI スケーリング対応）。
  */
 function isGradientHardEdgePixel(
   data: Uint8Array,
@@ -83,36 +179,29 @@ function isGradientHardEdgePixel(
   x: number,
   y: number,
   val: number,
-  edgeMinRaw: number,
-  edgeMaxRaw: number,
+  thresholds: HalftoneRawThresholds,
 ): boolean {
-  if (val < edgeMinRaw || val > edgeMaxRaw) return false;
+  if (val < thresholds.edgeMinRaw || val > thresholds.edgeMaxRaw) return false;
 
-  const dirs: Array<[number, number]> = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ];
-
-  for (const [dx, dy] of dirs) {
+  for (const [dx, dy] of EIGHT_DIRS) {
     const nx = x + dx;
     const ny = y + dy;
     if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-    // 隣接側が 0% 空白であること
     if (data[ny * width + nx] !== 0) continue;
 
-    // 逆方向（グラデーションの内側）に少なくとも 2 段階以上の連続した階調上昇があるかを確認
-    // （単色矩形の 1px アンチエイリアス縁では 1 回しか上昇しないため誤検知しない）
     let riseSteps = 0;
     let prev = val;
-    for (let dist = 2; dist <= 24; dist += 2) {
+    for (
+      let dist = thresholds.edgeScanStep;
+      dist <= thresholds.edgeScanMaxDist;
+      dist += thresholds.edgeScanStep
+    ) {
       const ix = x - dx * dist;
       const iy = y - dy * dist;
       if (ix < 0 || iy < 0 || ix >= width || iy >= height) break;
       const iv = data[iy * width + ix];
       if (iv === 0) break;
-      if (iv > prev + 1 && iv - val <= 110) {
+      if (iv > prev + 1 && iv - val <= MAX_GRADIENT_RISE_DELTA_RAW) {
         riseSteps += 1;
         prev = iv;
         if (riseSteps >= 2) return true;
@@ -143,16 +232,12 @@ export function analyzePageTacAndHalftone(
 
   const issues: PreflightIssue[] = [];
 
-  // 1. 総インキ量（TAC）超過解析（白版・ニス・抜き型は artworkChannels から除外済み）
+  // 1. 総インキ量（TAC）超過解析
   const tacSeverity = resolveRuleSeverity(ruleConfig, 'tacExceeded');
   if (tacSeverity) {
-    const tacLimitRaw = ((ruleConfig.maxTacPercent + 0.5) / 100) * 255;
-    let overCount = 0;
+    const { limitRaw } = computeTacLimitRaw(ruleConfig);
+    const tacBox = createPixelBboxTracker(width, height);
     let maxTacRaw = 0;
-    let minX = width;
-    let minY = height;
-    let maxX = 0;
-    let maxY = 0;
 
     for (let y = bounds.y0; y <= bounds.y1; y += 1) {
       const rowOffset = y * width;
@@ -163,19 +248,15 @@ export function analyzePageTacAndHalftone(
           sumRaw += artworkChannels[c].data[idx];
         }
         if (sumRaw > maxTacRaw) maxTacRaw = sumRaw;
-        if (sumRaw > tacLimitRaw) {
-          overCount += 1;
-          if (x < minX) minX = x;
-          if (y < minY) minY = y;
-          if (x > maxX) maxX = x;
-          if (y > maxY) maxY = y;
+        if (sumRaw > limitRaw) {
+          tacBox.add(x, y);
         }
       }
     }
 
-    if (overCount >= 4) {
+    if (tacBox.count >= MIN_TAC_OVER_PIXELS) {
       const maxTacPercent = Math.round((maxTacRaw / 255) * 1000) / 10;
-      const areaPercent = (overCount / areaPixelCount) * 100;
+      const areaPercent = (tacBox.count / areaPixelCount) * 100;
       issues.push({
         id: `p${pageNumber}-tac-exceeded`,
         ruleId: 'tac-exceeded',
@@ -188,7 +269,7 @@ export function analyzePageTacAndHalftone(
         thresholdValue: `${ruleConfig.maxTacPercent}% 以下`,
         recommendation:
           '裏移り・乾燥不良・ブロッキングを防ぐため、UCR / GCR による下色除去やインキ総量制限付きプロファイルでの CMYK 再分解を行ってください。',
-        bboxPt: pixelRectToPt(minX, minY, maxX, maxY, ptPerPxX, ptPerPxY),
+        bboxPt: tacBox.toPtBox(ptPerPxX, ptPerPxY),
       });
     }
   }
@@ -197,33 +278,17 @@ export function analyzePageTacAndHalftone(
   const hlSeverity = resolveRuleSeverity(ruleConfig, 'highlightDotTooLow');
   const edgeSeverity = resolveRuleSeverity(ruleConfig, 'gradientHardEdge');
   const shSeverity = resolveRuleSeverity(ruleConfig, 'shadowDotTooHigh');
-
-  const minHlRaw = Math.max(1, Math.round((ruleConfig.minHighlightDotPercent / 100) * 255));
-  const maxShRaw = Math.min(254, Math.round((ruleConfig.maxShadowDotPercent / 100) * 255));
-  const edgeMinRaw = Math.max(2, Math.round(((ruleConfig.minHighlightDotPercent * 0.5) / 100) * 255));
-  const edgeMaxRaw = Math.min(85, Math.round(((ruleConfig.minHighlightDotPercent + 10) / 100) * 255));
+  const thresholds = computeHalftoneThresholds(ruleConfig, sepData.effectiveDpi);
 
   for (const { plate, data } of artworkChannels) {
-    let hlCount = 0;
+    const hlBox = createPixelBboxTracker(width, height);
     let hlMinRaw = 255;
-    let hlMinX = width;
-    let hlMinY = height;
-    let hlMaxX = 0;
-    let hlMaxY = 0;
 
-    let edgeCount = 0;
-    let edgeMinVal = 255;
-    let edgeMinX = width;
-    let edgeMinY = height;
-    let edgeMaxX = 0;
-    let edgeMaxY = 0;
+    const edgeBox = createPixelBboxTracker(width, height);
+    let edgeMinRaw = 255;
 
-    let shCount = 0;
+    const shBox = createPixelBboxTracker(width, height);
     let shMaxRaw = 0;
-    let shMinX = width;
-    let shMinY = height;
-    let shMaxX = 0;
-    let shMaxY = 0;
 
     for (let y = bounds.y0; y <= bounds.y1; y += 1) {
       const rowOffset = y * width;
@@ -232,56 +297,34 @@ export function analyzePageTacAndHalftone(
         const v = data[idx];
         if (v === 0 || v === 255) continue;
 
-        // A. ハイライト飛び（アンチエイリアス 1px 縁除外のため 4 近傍チェック）
-        if (hlSeverity && v >= 1 && v < minHlRaw) {
-          let neighbors = 0;
-          if (x > bounds.x0 && data[idx - 1] >= 1 && data[idx - 1] < minHlRaw) neighbors += 1;
-          if (x < bounds.x1 && data[idx + 1] >= 1 && data[idx + 1] < minHlRaw) neighbors += 1;
-          if (y > bounds.y0 && data[idx - width] >= 1 && data[idx - width] < minHlRaw) neighbors += 1;
-          if (y < bounds.y1 && data[idx + width] >= 1 && data[idx + width] < minHlRaw) neighbors += 1;
-          if (neighbors >= 2) {
-            hlCount += 1;
+        if (hlSeverity && v >= 1 && v < thresholds.minHlRaw) {
+          if (
+            countFourNeighborsInRange(data, width, bounds, x, y, idx, 1, thresholds.minHlRaw - 1) >=
+            2
+          ) {
+            hlBox.add(x, y);
             if (v < hlMinRaw) hlMinRaw = v;
-            if (x < hlMinX) hlMinX = x;
-            if (y < hlMinY) hlMinY = y;
-            if (x > hlMaxX) hlMaxX = x;
-            if (y > hlMaxY) hlMaxY = y;
           }
         }
 
-        // B. グラデーション 0% 落ち（ハードエッジ）
-        if (
-          edgeSeverity &&
-          isGradientHardEdgePixel(data, width, height, x, y, v, edgeMinRaw, edgeMaxRaw)
-        ) {
-          edgeCount += 1;
-          if (v < edgeMinVal) edgeMinVal = v;
-          if (x < edgeMinX) edgeMinX = x;
-          if (y < edgeMinY) edgeMinY = y;
-          if (x > edgeMaxX) edgeMaxX = x;
-          if (y > edgeMaxY) edgeMaxY = y;
+        if (edgeSeverity && isGradientHardEdgePixel(data, width, height, x, y, v, thresholds)) {
+          edgeBox.add(x, y);
+          if (v < edgeMinRaw) edgeMinRaw = v;
         }
 
-        // C. シャドウ潰れ（上限超かつ 100% ベタ未満、アンチエイリアス縁除外）
-        if (shSeverity && v > maxShRaw && v <= 254) {
-          let neighbors = 0;
-          if (x > bounds.x0 && data[idx - 1] > maxShRaw && data[idx - 1] <= 254) neighbors += 1;
-          if (x < bounds.x1 && data[idx + 1] > maxShRaw && data[idx + 1] <= 254) neighbors += 1;
-          if (y > bounds.y0 && data[idx - width] > maxShRaw && data[idx - width] <= 254) neighbors += 1;
-          if (y < bounds.y1 && data[idx + width] > maxShRaw && data[idx + width] <= 254) neighbors += 1;
-          if (neighbors >= 2) {
-            shCount += 1;
+        if (shSeverity && v > thresholds.maxShRaw && v <= 254) {
+          if (
+            countFourNeighborsInRange(data, width, bounds, x, y, idx, thresholds.maxShRaw + 1, 254) >=
+            2
+          ) {
+            shBox.add(x, y);
             if (v > shMaxRaw) shMaxRaw = v;
-            if (x < shMinX) shMinX = x;
-            if (y < shMinY) shMinY = y;
-            if (x > shMaxX) shMaxX = x;
-            if (y > shMaxY) shMaxY = y;
           }
         }
       }
     }
 
-    if (hlSeverity && hlCount >= 8) {
+    if (hlSeverity && hlBox.count >= MIN_HALFTONE_CLUSTER_PIXELS) {
       const minPct = Math.round((hlMinRaw / 255) * 1000) / 10;
       issues.push({
         id: `p${pageNumber}-hl-${plate.id}`,
@@ -294,12 +337,12 @@ export function analyzePageTacAndHalftone(
         measuredValue: `${plate.name} ${minPct.toFixed(1)}%`,
         thresholdValue: `${ruleConfig.minHighlightDotPercent}% 以上または 0%`,
         recommendation: `ハイライトの網点を ${ruleConfig.minHighlightDotPercent}% 以上へ引き上げるか、0% へ完全に落としてください。`,
-        bboxPt: pixelRectToPt(hlMinX, hlMinY, hlMaxX, hlMaxY, ptPerPxX, ptPerPxY),
+        bboxPt: hlBox.toPtBox(ptPerPxX, ptPerPxY),
       });
     }
 
-    if (edgeSeverity && edgeCount >= 6) {
-      const edgePct = Math.round((edgeMinVal / 255) * 1000) / 10;
+    if (edgeSeverity && edgeBox.count >= MIN_HARD_EDGE_PIXELS) {
+      const edgePct = Math.round((edgeMinRaw / 255) * 1000) / 10;
       issues.push({
         id: `p${pageNumber}-edge-${plate.id}`,
         ruleId: 'gradient-hard-edge',
@@ -312,11 +355,11 @@ export function analyzePageTacAndHalftone(
         thresholdValue: '0% 落ち境界の回避または最小網点維持',
         recommendation:
           'グラデーション終端を最小網点（例: 3〜5%）で止めて地色へ馴染ませるか、絵柄の境界・塗り足し側へ逃がしてください。',
-        bboxPt: pixelRectToPt(edgeMinX, edgeMinY, edgeMaxX, edgeMaxY, ptPerPxX, ptPerPxY),
+        bboxPt: edgeBox.toPtBox(ptPerPxX, ptPerPxY),
       });
     }
 
-    if (shSeverity && shCount >= 8) {
+    if (shSeverity && shBox.count >= MIN_HALFTONE_CLUSTER_PIXELS) {
       const maxPct = Math.round((shMaxRaw / 255) * 1000) / 10;
       issues.push({
         id: `p${pageNumber}-sh-${plate.id}`,
@@ -329,7 +372,7 @@ export function analyzePageTacAndHalftone(
         measuredValue: `${plate.name} ${maxPct.toFixed(1)}%`,
         thresholdValue: `${ruleConfig.maxShadowDotPercent}% 以下または 100% ベタ`,
         recommendation: `シャドウ部の網点を ${ruleConfig.maxShadowDotPercent}% 以下へ抑えるか、100% ベタへ統一してください。`,
-        bboxPt: pixelRectToPt(shMinX, shMinY, shMaxX, shMaxY, ptPerPxX, ptPerPxY),
+        bboxPt: shBox.toPtBox(ptPerPxX, ptPerPxY),
       });
     }
   }
@@ -342,18 +385,19 @@ export function analyzePageTacAndHalftone(
  */
 export function buildTacHeatmapRgba(
   sepData: PageSeparationData,
-  plates: PlateInfo[],
   geometry: PageGeometry,
+  plates: PlateInfo[],
   ruleConfig: PreflightRuleConfig,
 ): Uint8ClampedArray {
   const { width, height } = sepData;
   const rgba = new Uint8ClampedArray(width * height * 4);
+  if (!resolveRuleSeverity(ruleConfig, 'tacExceeded')) return rgba;
+
   const artworkChannels = getArtworkChannels(sepData, plates);
   if (artworkChannels.length === 0) return rgba;
 
   const { bounds } = getInspectionPixelBounds(sepData, geometry, ruleConfig);
-  const limitRaw = (ruleConfig.maxTacPercent / 100) * 255;
-  const warnRaw = limitRaw * 0.85;
+  const { limitRaw, warnRaw } = computeTacLimitRaw(ruleConfig);
 
   for (let y = bounds.y0; y <= bounds.y1; y += 1) {
     const rowOffset = y * width;
@@ -386,25 +430,27 @@ export function buildTacHeatmapRgba(
 
 /**
  * 網点異常 3 パターン（ハイライト飛び＝シアン、0% 落ち＝イエロー、シャドウ潰れ＝マゼンタ）の
- * オーバーレイ RGBA 画像を生成する。targetPlateId 指定時は単一版のみ表示。
+ * オーバーレイ RGBA 画像を生成する。重要度が OFF のルールは描画しない。
  */
 export function buildHalftoneOverlayRgba(
   sepData: PageSeparationData,
-  plates: PlateInfo[],
   geometry: PageGeometry,
+  plates: PlateInfo[],
   ruleConfig: PreflightRuleConfig,
-  targetPlateId?: string,
+  targetPlateId?: string | null,
 ): Uint8ClampedArray {
   const { width, height } = sepData;
   const rgba = new Uint8ClampedArray(width * height * 4);
   const artworkChannels = getArtworkChannels(sepData, plates, targetPlateId);
   if (artworkChannels.length === 0) return rgba;
 
+  const showHl = resolveRuleSeverity(ruleConfig, 'highlightDotTooLow') !== null;
+  const showEdge = resolveRuleSeverity(ruleConfig, 'gradientHardEdge') !== null;
+  const showSh = resolveRuleSeverity(ruleConfig, 'shadowDotTooHigh') !== null;
+  if (!showHl && !showEdge && !showSh) return rgba;
+
   const { bounds } = getInspectionPixelBounds(sepData, geometry, ruleConfig);
-  const minHlRaw = Math.max(1, Math.round((ruleConfig.minHighlightDotPercent / 100) * 255));
-  const maxShRaw = Math.min(254, Math.round((ruleConfig.maxShadowDotPercent / 100) * 255));
-  const edgeMinRaw = Math.max(2, Math.round(((ruleConfig.minHighlightDotPercent * 0.5) / 100) * 255));
-  const edgeMaxRaw = Math.min(85, Math.round(((ruleConfig.minHighlightDotPercent + 10) / 100) * 255));
+  const thresholds = computeHalftoneThresholds(ruleConfig, sepData.effectiveDpi);
 
   for (const { data } of artworkChannels) {
     for (let y = bounds.y0; y <= bounds.y1; y += 1) {
@@ -415,30 +461,28 @@ export function buildHalftoneOverlayRgba(
         if (v === 0 || v === 255) continue;
 
         const dst = idx * 4;
-        if (isGradientHardEdgePixel(data, width, height, x, y, v, edgeMinRaw, edgeMaxRaw)) {
+        if (showEdge && isGradientHardEdgePixel(data, width, height, x, y, v, thresholds)) {
           rgba[dst] = 250;
           rgba[dst + 1] = 204;
           rgba[dst + 2] = 21;
           rgba[dst + 3] = 225;
-        } else if (v >= 1 && v < minHlRaw) {
-          let neighbors = 0;
-          if (x > bounds.x0 && data[idx - 1] >= 1 && data[idx - 1] < minHlRaw) neighbors += 1;
-          if (x < bounds.x1 && data[idx + 1] >= 1 && data[idx + 1] < minHlRaw) neighbors += 1;
-          if (y > bounds.y0 && data[idx - width] >= 1 && data[idx - width] < minHlRaw) neighbors += 1;
-          if (y < bounds.y1 && data[idx + width] >= 1 && data[idx + width] < minHlRaw) neighbors += 1;
-          if (neighbors >= 2 && rgba[dst + 3] < 185) {
+        } else if (showHl && v >= 1 && v < thresholds.minHlRaw) {
+          if (
+            countFourNeighborsInRange(data, width, bounds, x, y, idx, 1, thresholds.minHlRaw - 1) >=
+              2 &&
+            rgba[dst + 3] < 185
+          ) {
             rgba[dst] = 6;
             rgba[dst + 1] = 182;
             rgba[dst + 2] = 212;
             rgba[dst + 3] = 185;
           }
-        } else if (v > maxShRaw && v <= 254) {
-          let neighbors = 0;
-          if (x > bounds.x0 && data[idx - 1] > maxShRaw && data[idx - 1] <= 254) neighbors += 1;
-          if (x < bounds.x1 && data[idx + 1] > maxShRaw && data[idx + 1] <= 254) neighbors += 1;
-          if (y > bounds.y0 && data[idx - width] > maxShRaw && data[idx - width] <= 254) neighbors += 1;
-          if (y < bounds.y1 && data[idx + width] > maxShRaw && data[idx + width] <= 254) neighbors += 1;
-          if (neighbors >= 2 && rgba[dst + 3] < 185) {
+        } else if (showSh && v > thresholds.maxShRaw && v <= 254) {
+          if (
+            countFourNeighborsInRange(data, width, bounds, x, y, idx, thresholds.maxShRaw + 1, 254) >=
+              2 &&
+            rgba[dst + 3] < 185
+          ) {
             rgba[dst] = 236;
             rgba[dst + 1] = 72;
             rgba[dst + 2] = 153;

@@ -10,6 +10,7 @@ import {
   renderDocumentPage,
   renderPageSeparations,
 } from '../engine/preflightEngine';
+import type { PlateRoleOverrides, PreflightRuleConfig } from '../engine/types';
 import { WorkerRequest, WorkerResponse } from './protocol';
 
 interface CachedDocument {
@@ -86,6 +87,41 @@ function serializeError(id: number, err: unknown): WorkerResponse {
   };
 }
 
+async function runInspectionWithCapturedSeparation(
+  id: number,
+  input: {
+    fileName: string;
+    bytes: Uint8Array;
+    declaredSizeBytes: number;
+    ruleConfig: PreflightRuleConfig;
+    plateRoleOverrides?: PlateRoleOverrides;
+  },
+  pageIndex: number,
+  dpi: number,
+) {
+  let capturedSep: PageSeparationData | null = null;
+  const result = await inspectDocument(input, {
+    highResPageIndex: pageIndex,
+    targetDpi: dpi,
+    captureSeparationPageIndex: pageIndex,
+    onCaptureSeparation: (sep) => {
+      capturedSep = sep;
+    },
+    onProgress: (progress) => {
+      postResponse({ id, type: 'progress', progress });
+    },
+  });
+  const safePageIndex = Math.max(0, Math.min(pageIndex, result.pageCount - 1));
+  const { rendered, separations, transfers } = await renderPageBundle(
+    input.bytes,
+    safePageIndex,
+    result.plates,
+    dpi,
+    safePageIndex === pageIndex ? capturedSep : null,
+  );
+  postResponse({ id, type: 'inspected', result, rendered, separations }, transfers);
+}
+
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
 
@@ -101,45 +137,17 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
       cachedDoc = { bytes, fileName: req.fileName, declaredSize: req.declaredSizeBytes };
 
-      let capturedSep: PageSeparationData | null = null;
-      const result = await inspectDocument(
+      await runInspectionWithCapturedSeparation(
+        req.id,
         {
           fileName: req.fileName,
           bytes,
           declaredSizeBytes: req.declaredSizeBytes,
           ruleConfig: req.ruleConfig,
         },
-        {
-          targetDpi: dpi,
-          captureSeparationPageIndex: req.pageIndex,
-          onCaptureSeparation: (sep) => {
-            capturedSep = sep;
-          },
-          onProgress: (progress) => {
-            postResponse({ id: req.id, type: 'progress', progress });
-          },
-        },
-      );
-
-      postResponse({
-        id: req.id,
-        type: 'progress',
-        progress: {
-          stage: 'rendering',
-          message: `ページ ${req.pageIndex + 1} のプレビュー画像を生成しています...`,
-          percent: 92,
-        },
-      });
-
-      const { rendered, separations, transfers } = await renderPageBundle(
-        bytes,
         req.pageIndex,
-        result.plates,
         dpi,
-        capturedSep,
       );
-
-      postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
       return;
     }
 
@@ -147,8 +155,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const doc = requireCachedDocument();
       const dpi = req.targetDpi ?? DEFAULT_RENDER_DPI;
 
-      let capturedSep: PageSeparationData | null = null;
-      const result = await inspectDocument(
+      await runInspectionWithCapturedSeparation(
+        req.id,
         {
           fileName: doc.fileName,
           bytes: doc.bytes,
@@ -156,28 +164,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           ruleConfig: req.ruleConfig,
           plateRoleOverrides: req.plateRoleOverrides,
         },
-        {
-          targetDpi: dpi,
-          captureSeparationPageIndex: req.pageIndex,
-          onCaptureSeparation: (sep) => {
-            capturedSep = sep;
-          },
-          onProgress: (progress) => {
-            postResponse({ id: req.id, type: 'progress', progress });
-          },
-        },
-      );
-
-      const safePageIndex = Math.max(0, Math.min(req.pageIndex, result.pageCount - 1));
-      const { rendered, separations, transfers } = await renderPageBundle(
-        doc.bytes,
-        safePageIndex,
-        result.plates,
+        req.pageIndex,
         dpi,
-        safePageIndex === req.pageIndex ? capturedSep : null,
       );
-
-      postResponse({ id: req.id, type: 'inspected', result, rendered, separations }, transfers);
       return;
     }
 

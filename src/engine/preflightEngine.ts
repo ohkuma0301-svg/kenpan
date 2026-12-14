@@ -226,6 +226,8 @@ export interface InspectDocumentOptions {
   /** 指定ページの分版データを呼び出し元へ再利用受け渡しする（2 重レンダリング回避） */
   captureSeparationPageIndex?: number;
   onCaptureSeparation?: (sepData: PageSeparationData) => void;
+  /** 高精細再検査する対象ページ番号（0-based）。未指定時は全ページ 150 DPI 標準 */
+  highResPageIndex?: number;
   targetDpi?: number;
 }
 
@@ -333,14 +335,16 @@ export async function inspectDocument(
         );
         allIssues.push(...hairlineIssues);
 
-        // 分版ラスタライズ解析（TAC 超過・網点異常 3 種）
+        // 分版ラスタライズ解析（表示中ページのみ 300 DPI 高精細可、他ページは常に 150 DPI 標準でメモリ保護）
         onProgress?.({
           stage: 'analyzing-pages',
           message: `ページ ${i + 1} / ${pageCount} の総インキ量・網点を解析しています...`,
           percent: 75 + Math.round(((i + 1) / pageCount) * 15),
         });
+        const pageDpi =
+          opts.highResPageIndex === i ? (opts.targetDpi ?? DEFAULT_RENDER_DPI) : DEFAULT_RENDER_DPI;
         const sepData = renderPageSeparationsFromDoc(pdfDoc, i, classifiedPlates, {
-          targetDpi: opts.targetDpi ?? DEFAULT_RENDER_DPI,
+          targetDpi: pageDpi,
         });
         const tacHalftoneIssues = analyzePageTacAndHalftone(
           sepData,

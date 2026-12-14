@@ -18,7 +18,7 @@ interface LeftSidebarProps {
   visiblePlateIds: ReadonlySet<string>;
   whiteDisplayMode: WhiteDisplayMode;
   displayMode: DisplayOverlayMode;
-  halftonePlateFilter: string;
+  halftonePlateFilter: string | null;
   renderDpi: RenderResolutionDpi;
   onChangePage: (pageIndex: number) => void;
   onTogglePlate: (plateId: string) => void;
@@ -27,7 +27,7 @@ interface LeftSidebarProps {
   onChangePlateRole: (plateId: string, role: PlateRole) => void;
   onChangeWhiteDisplayMode: (mode: WhiteDisplayMode) => void;
   onChangeDisplayMode: (mode: DisplayOverlayMode) => void;
-  onChangeHalftonePlateFilter: (plateId: string) => void;
+  onChangeHalftonePlateFilter: (plateId: string | null) => void;
   onChangeRenderDpi: (dpi: RenderResolutionDpi) => void;
 }
 
@@ -268,12 +268,12 @@ export function LeftSidebar({
               {displayMode === 'halftone-anomalies' && (
                 <div className="space-y-1.5">
                   <select
-                    value={halftonePlateFilter}
-                    onChange={(e) => onChangeHalftonePlateFilter(e.target.value)}
+                    value={halftonePlateFilter ?? ''}
+                    onChange={(e) => onChangeHalftonePlateFilter(e.target.value || null)}
                     aria-label="網点異常の対象版を絞り込み"
                     className="w-full rounded border border-slate-700 bg-slate-800 px-2 py-1 text-[10px] text-slate-200"
                   >
-                    <option value="all">すべての絵柄版 ({artworkPlates.length})</option>
+                    <option value="">すべての絵柄版 ({artworkPlates.length})</option>
                     {artworkPlates.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name} のみ

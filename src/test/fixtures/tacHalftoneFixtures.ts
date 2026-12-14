@@ -94,3 +94,43 @@ export function createWhiteOverlapSafeTacPdf(): Uint8Array {
     doc.destroy();
   }
 }
+
+/**
+ * チケット 07 向け:
+ * 絵柄特色（PANTONE 485 C）に 2% のハイライト極小網点を持つ PDF。
+ * 特色版でもハイライト飛びが検出されることを検証する。
+ */
+export function createSpotHighlightDotPdf(): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  try {
+    const mediaSize = mmToPt(120);
+    const csSpot = doc.addObject([
+      'Separation',
+      'PANTONE 485 C',
+      'DeviceCMYK',
+      { FunctionType: 2, Domain: [0, 1], C0: [0, 0, 0, 0], C1: [0, 0.95, 1.0, 0], N: 1 },
+    ]);
+    const res = doc.addObject({
+      ColorSpace: { CSSpot: csSpot },
+    });
+
+    const content = [
+      // PANTONE 485 C 2%（25..55mm, 25..55mm）
+      `q /CSSpot cs 0.02 scn ${mmToPt(25).toFixed(2)} ${mmToPt(25).toFixed(2)} ${mmToPt(30).toFixed(2)} ${mmToPt(30).toFixed(2)} re f Q`,
+    ].join('\n');
+
+    const pageObj = doc.addPage([0, 0, mediaSize, mediaSize], 0, res, content);
+    pageObj.put('TrimBox', [mmToPt(10), mmToPt(10), mmToPt(110), mmToPt(110)]);
+    pageObj.put('BleedBox', [mmToPt(7), mmToPt(7), mmToPt(113), mmToPt(113)]);
+    doc.insertPage(-1, pageObj);
+
+    const buf = doc.saveToBuffer('');
+    try {
+      return new Uint8Array(buf.asUint8Array());
+    } finally {
+      buf.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+}

@@ -28,9 +28,20 @@ function normalizeRect(rect: Rect, mediaRect: Rect): BoxRectPt {
   };
 }
 
+function containsBox(outer: BoxRectPt, inner: BoxRectPt): boolean {
+  const eps = 0.05;
+  return (
+    inner.x0 >= outer.x0 - eps &&
+    inner.y0 >= outer.y0 - eps &&
+    inner.x1 <= outer.x1 + eps &&
+    inner.y1 <= outer.y1 + eps
+  );
+}
+
 function isReversePaintColor(
   cs: ColorSpace | null,
   color: number[],
+  roleBySpotName: Map<string, PlateRole>,
   whiteKeywords: string[],
 ): boolean {
   if (!cs) return false;
@@ -44,8 +55,12 @@ function isReversePaintColor(
     return color[0] > 0.98 && color[1] > 0.98 && color[2] > 0.98;
   }
   const spots = parseSpotNamesFromColorSpaceName(cs.getName());
-  if (spots.length === 1 && matchesAnyPlateKeyword(spots, whiteKeywords)) {
-    return true;
+  if (spots.length === 1) {
+    const classifiedRole = roleBySpotName.get(spots[0]);
+    if (classifiedRole !== undefined) {
+      return classifiedRole === 'white';
+    }
+    return matchesAnyPlateKeyword(spots, whiteKeywords);
   }
   return false;
 }
@@ -54,29 +69,38 @@ function transformPoint(ctm: Matrix, x: number, y: number): [number, number] {
   return [ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]];
 }
 
-interface SubpathMetrics {
+interface RawSubpath {
+  areaMm2: number;
+  perimeterMm: number;
+  minDimMm: number;
+  maxDimMm: number;
+  bboxPt: BoxRectPt;
+}
+
+interface MeasuredPathFeature {
   estimatedWidthMm: number;
   maxDimMm: number;
   bboxPt: BoxRectPt;
 }
 
 /**
- * 塗りつぶし閉パス（アウトライン化済み文字や細い塗り罫線）の各サブパスから
- * 水力等価幅 (2 * Area / Perimeter) および短辺寸法を計測し、極細画線を特定する。
+ * 塗りつぶし閉パス（アウトライン化済み文字や細い塗り罫線）の各サブパスを計測する。
+ * 外周＋内穴（「O」「口」「日」等の中抜き文字）を持つ複合パスでは、内穴面積を差し引き
+ * 周囲長を合算した水力等価幅 (2 * NetArea / TotalPerimeter) で画線太さを厳密に算出する。
  */
 function measureFilledSubpaths(
   path: Path,
   ctm: Matrix,
   mediaRect: Rect,
-): SubpathMetrics[] {
-  const subpaths: Array<Array<[number, number]>> = [];
+): MeasuredPathFeature[] {
+  const polygons: Array<Array<[number, number]>> = [];
   let current: Array<[number, number]> = [];
   let curX = 0;
   let curY = 0;
 
   const flush = () => {
     if (current.length >= 3) {
-      subpaths.push(current);
+      polygons.push(current);
     }
     current = [];
   };
@@ -94,7 +118,6 @@ function measureFilledSubpaths(
       current.push(transformPoint(ctm, x, y));
     },
     curveTo(x1, y1, x2, y2, x3, y3) {
-      // 3 次ベジェ曲線を 4 分割サンプリングして面積・周囲長を近似
       const sx = curX;
       const sy = curY;
       for (let step = 1; step <= 4; step += 1) {
@@ -115,8 +138,8 @@ function measureFilledSubpaths(
   });
   flush();
 
-  const metrics: SubpathMetrics[] = [];
-  for (const pts of subpaths) {
+  const rawSubpaths: RawSubpath[] = [];
+  for (const pts of polygons) {
     let minX = Infinity;
     let minY = Infinity;
     let maxX = -Infinity;
@@ -137,26 +160,56 @@ function measureFilledSubpaths(
 
     const wMm = (maxX - minX) * MM_PER_PT;
     const hMm = (maxY - minY) * MM_PER_PT;
-    const minDimMm = Math.min(wMm, hMm);
-    const maxDimMm = Math.max(wMm, hMm);
     const areaMm2 = Math.abs(area2) * 0.5 * MM_PER_PT * MM_PER_PT;
     const perimeterMm = perimeterPt * MM_PER_PT;
-
     if (perimeterMm < 0.05 || areaMm2 <= 0) continue;
 
-    // 細長図形およびアウトライン文字の画線太さ推定:
-    // 長さ L, 幅 t の画線は Area ≈ L*t, Perimeter ≈ 2L なので 2*Area/Perimeter ≈ t
-    const hydraulicWidthMm = (2 * areaMm2) / perimeterMm;
-    const estimatedWidthMm = Math.min(minDimMm, hydraulicWidthMm);
-
-    metrics.push({
-      estimatedWidthMm,
-      maxDimMm,
+    rawSubpaths.push({
+      areaMm2,
+      perimeterMm,
+      minDimMm: Math.min(wMm, hMm),
+      maxDimMm: Math.max(wMm, hMm),
       bboxPt: normalizeRect([minX, minY, maxX, maxY], mediaRect),
     });
   }
 
-  return metrics;
+  // 面積の大きい順に並べ、外枠サブパスとそれに完全に包含される内穴サブパスを対応づける
+  const sorted = [...rawSubpaths].sort((a, b) => b.areaMm2 - a.areaMm2);
+  const consumedAsHole = new Set<number>();
+  const features: MeasuredPathFeature[] = [];
+
+  for (let i = 0; i < sorted.length; i += 1) {
+    if (consumedAsHole.has(i)) continue;
+    const outer = sorted[i];
+    let netArea = outer.areaMm2;
+    let totalPerimeter = outer.perimeterMm;
+    let hasHole = false;
+
+    for (let j = i + 1; j < sorted.length; j += 1) {
+      if (consumedAsHole.has(j)) continue;
+      const candidate = sorted[j];
+      if (candidate.areaMm2 < outer.areaMm2 * 0.99 && containsBox(outer.bboxPt, candidate.bboxPt)) {
+        consumedAsHole.add(j);
+        netArea -= candidate.areaMm2;
+        totalPerimeter += candidate.perimeterMm;
+        hasHole = true;
+      }
+    }
+
+    if (netArea <= 0) continue;
+    const hydraulicWidthMm = (2 * netArea) / totalPerimeter;
+    const estimatedWidthMm = hasHole
+      ? hydraulicWidthMm
+      : Math.min(outer.minDimMm, hydraulicWidthMm);
+
+    features.push({
+      estimatedWidthMm,
+      maxDimMm: outer.maxDimMm,
+      bboxPt: outer.bboxPt,
+    });
+  }
+
+  return features;
 }
 
 /**
@@ -200,10 +253,10 @@ export function analyzePageHairlinesAndThinPaths(
     if (!cs) return false;
     const spots = parseSpotNamesFromColorSpaceName(cs.getName());
     if (spots.length === 0) return false;
-    // 抜き型・ニス版はヘアライン判定から除外（白版は白抜き対象のため除外しない）
+    // 抜き型・ニス・下地白版（独立特殊版）は絵柄ヘアライン判定から除外
     return spots.every((spotName) => {
       const role = roleBySpotName.get(spotName);
-      return role !== undefined && role !== 'white' && isSpecialLayerPlateRole(role);
+      return role !== undefined && isSpecialLayerPlateRole(role);
     });
   };
 
@@ -222,7 +275,12 @@ export function analyzePageHairlinesAndThinPaths(
       if (!intersectsBox(bboxPt, inspectionAreaPt)) return;
 
       const rawWidthPt = stroke.getLineWidth();
-      const isReverse = isReversePaintColor(colorspace, color, ruleConfig.keywordRules.white);
+      const isReverse = isReversePaintColor(
+        colorspace,
+        color,
+        roleBySpotName,
+        ruleConfig.keywordRules.white,
+      );
       const thresholdMm = isReverse
         ? ruleConfig.minReverseLineWidthMm
         : ruleConfig.minLineWidthMm;
@@ -276,16 +334,25 @@ export function analyzePageHairlinesAndThinPaths(
       const outerBoxPt = normalizeRect(rawBounds, mediaRect);
       if (!intersectsBox(outerBoxPt, inspectionAreaPt)) return;
 
-      const isReverse = isReversePaintColor(colorspace, color, ruleConfig.keywordRules.white);
+      const isReverse = isReversePaintColor(
+        colorspace,
+        color,
+        roleBySpotName,
+        ruleConfig.keywordRules.white,
+      );
       const thresholdMm = isReverse
         ? ruleConfig.minReverseLineWidthMm
         : ruleConfig.minLineWidthMm;
 
-      const subpaths = measureFilledSubpaths(path, ctm, mediaRect);
-      for (const sp of subpaths) {
-        if (!intersectsBox(sp.bboxPt, inspectionAreaPt)) continue;
-        // 意味のある長さ（0.4mm 以上）を持ち、推定画線幅が基準未満の極細塗りパスを検出
-        if (sp.maxDimMm >= 0.4 && sp.estimatedWidthMm > 0.005 && sp.estimatedWidthMm + 0.001 < thresholdMm) {
+      const features = measureFilledSubpaths(path, ctm, mediaRect);
+      let reportedInPath = 0;
+      for (const feat of features) {
+        if (!intersectsBox(feat.bboxPt, inspectionAreaPt)) continue;
+        if (
+          feat.maxDimMm >= 0.4 &&
+          feat.estimatedWidthMm > 0.005 &&
+          feat.estimatedWidthMm + 0.001 < thresholdMm
+        ) {
           const ruleId = isReverse ? 'outlined-reverse-thin-path' : 'outlined-thin-path';
           pushIssue(ruleId, {
             ruleId,
@@ -293,20 +360,20 @@ export function analyzePageHairlinesAndThinPaths(
             severity,
             category: 'hairline',
             title: isReverse
-              ? `アウトライン済み極細白抜きパスを検出しました（約 ${sp.estimatedWidthMm.toFixed(2)} mm）`
-              : `アウトライン済み極細パスを検出しました（約 ${sp.estimatedWidthMm.toFixed(2)} mm）`,
+              ? `アウトライン済み極細白抜きパスを検出しました（約 ${feat.estimatedWidthMm.toFixed(2)} mm）`
+              : `アウトライン済み極細パスを検出しました（約 ${feat.estimatedWidthMm.toFixed(2)} mm）`,
             detail: isReverse
-              ? `塗りパス（白抜き文字・白抜き細線相当）の推定幅が約 ${sp.estimatedWidthMm.toFixed(2)} mm です。印刷時の潰れリスクがあります。`
-              : `塗りパス（アウトライン済み文字・極細図形相当）の推定幅が約 ${sp.estimatedWidthMm.toFixed(2)} mm です。かすれ・欠けのリスクがあります。`,
-            measuredValue: `約 ${sp.estimatedWidthMm.toFixed(2)} mm`,
+              ? `塗りパス（白抜き文字・白抜き細線相当）の推定幅が約 ${feat.estimatedWidthMm.toFixed(2)} mm です。印刷時の潰れリスクがあります。`
+              : `塗りパス（アウトライン済み文字・極細図形相当）の推定幅が約 ${feat.estimatedWidthMm.toFixed(2)} mm です。かすれ・欠けのリスクがあります。`,
+            measuredValue: `約 ${feat.estimatedWidthMm.toFixed(2)} mm`,
             thresholdValue: `${thresholdMm.toFixed(2)} mm 以上`,
             recommendation: isReverse
               ? `白抜き文字や白抜き罫線の太さを ${thresholdMm.toFixed(2)} mm 以上に広げるか、書体ウェイトを太くしてください。`
               : `アウトライン済み文字のウェイトを太くするか、パス幅を ${thresholdMm.toFixed(2)} mm 以上へ調整してください。`,
-            bboxPt: sp.bboxPt,
+            bboxPt: feat.bboxPt,
           });
-          // 1 つの fillPath 内の複数サブパスで同一文字が何十件も出ないよう代表 1 件に集約
-          break;
+          reportedInPath += 1;
+          if (reportedInPath >= 5) break;
         }
       }
     },

@@ -45,7 +45,7 @@ export function App() {
   const [visiblePlateIds, setVisiblePlateIds] = useState<Set<string>>(new Set());
   const [whiteDisplayMode, setWhiteDisplayMode] = useState<WhiteDisplayMode>('normal');
   const [displayMode, setDisplayMode] = useState<DisplayOverlayMode>('normal');
-  const [halftonePlateFilter, setHalftonePlateFilter] = useState<string>('all');
+  const [halftonePlateFilter, setHalftonePlateFilter] = useState<string | null>(null);
   const [renderDpi, setRenderDpi] = useState<RenderResolutionDpi>(150);
   const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
   const [focusRequestSeq, setFocusRequestSeq] = useState(0);
@@ -163,7 +163,7 @@ export function App() {
         setVisiblePlateIds(new Set(result.plates.map((p) => p.id)));
         setWhiteDisplayMode('normal');
         setDisplayMode('normal');
-        setHalftonePlateFilter('all');
+        setHalftonePlateFilter(null);
         setRenderDpi(150);
       } catch (err) {
         await client.clearDocument().catch(() => {});
@@ -255,13 +255,15 @@ export function App() {
       setIsLoading(true);
       setError(null);
       try {
+        // ページ切替時はメモリ保護のため標準 150 DPI へ戻す（300 DPI は表示中ページのみ適用）
         const { rendered, separations: sepData } = await client.renderPage(
           pageIndex,
           documentResult.plates,
           (p) => setProgress(p),
-          renderDpi,
+          150,
         );
         setActivePageIndex(pageIndex);
+        setRenderDpi(150);
         setRenderedPage(rendered);
         setSeparations(sepData);
       } catch (err) {
@@ -273,7 +275,7 @@ export function App() {
         setProgress(null);
       }
     },
-    [documentResult, renderDpi],
+    [documentResult],
   );
 
   const handleChangeRenderDpi = useCallback(

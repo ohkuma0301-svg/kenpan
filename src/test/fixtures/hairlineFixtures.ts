@@ -98,3 +98,44 @@ export function createCleanThickLinesPdf(): Uint8Array {
     doc.destroy();
   }
 }
+
+/**
+ * チケット 06 向け:
+ * - スケール変換行列 cm（0.5 倍縮小）がかかった 0.20mm 線 → 実寸 0.10mm
+ * - 中抜き複合パス（アウトライン化済み「口」文字: 外枠 1.5mm × 1.5mm、内穴 1.3mm × 1.3mm → 画線幅 0.10mm）
+ */
+export function createScaledAndCompoundGlyphPdf(): Uint8Array {
+  const doc = new mupdf.PDFDocument();
+  try {
+    const mediaSize = mmToPt(120);
+    const res = doc.addObject({});
+
+    const outerX = mmToPt(50);
+    const outerY = mmToPt(50);
+    const outerS = mmToPt(1.5);
+    const innerX = mmToPt(50.1);
+    const innerY = mmToPt(50.1);
+    const innerS = mmToPt(1.3);
+
+    const content = [
+      // 1. 0.5倍スケール CTM 上の 0.20mm 線（実寸 0.10mm）、位置 x=20..40mm, y=30mm
+      `q 0.5 0 0 0.5 ${mmToPt(20).toFixed(2)} ${mmToPt(30).toFixed(2)} cm 0 0 0 1 K ${mmToPt(0.2).toFixed(3)} w 0 0 m ${mmToPt(40).toFixed(2)} 0 l S Q`,
+      // 2. 中抜き複合パス（「口」文字、even-odd 塗り f*）: 外枠 1.5mm、内穴 1.3mm → 画線幅 0.10mm
+      `q 0 0 0 1 k ${outerX.toFixed(3)} ${outerY.toFixed(3)} ${outerS.toFixed(3)} ${outerS.toFixed(3)} re ${innerX.toFixed(3)} ${innerY.toFixed(3)} ${innerS.toFixed(3)} ${innerS.toFixed(3)} re f* Q`,
+    ].join('\n');
+
+    const pageObj = doc.addPage([0, 0, mediaSize, mediaSize], 0, res, content);
+    pageObj.put('TrimBox', [mmToPt(10), mmToPt(10), mmToPt(110), mmToPt(110)]);
+    pageObj.put('BleedBox', [mmToPt(7), mmToPt(7), mmToPt(113), mmToPt(113)]);
+    doc.insertPage(-1, pageObj);
+
+    const buf = doc.saveToBuffer('');
+    try {
+      return new Uint8Array(buf.asUint8Array());
+    } finally {
+      buf.destroy();
+    }
+  } finally {
+    doc.destroy();
+  }
+}

@@ -3,7 +3,9 @@ import { BUILT_IN_PROFILES, inspectDocument } from '../../engine/preflightEngine
 import {
   createCleanThickLinesPdf,
   createHairlineAndOutlinedTextPdf,
+  createScaledAndCompoundGlyphPdf,
 } from '../fixtures/hairlineFixtures';
+import { mmToPt } from '../fixtures/syntheticPdf';
 
 describe('チケット 06: 最小線幅（ヘアライン）＆アウトライン化済み文字の細線・白抜き潰れチェック', () => {
   it('0pt 線・極細正線・極細白抜き線・アウトライン化済み極細塗りパス・極細白抜き塗りパスを検出し、トンボや抜き型は誤検知しない', async () => {
@@ -83,5 +85,31 @@ describe('チケット 06: 最小線幅（ヘアライン）＆アウトライ�
     });
 
     expect(result.issues.filter((i) => i.category === 'hairline')).toHaveLength(0);
+  });
+
+  it('cm スケール変換行列がかかった実寸 0.10mm ストロークと中抜き複合パス（「口」文字）を実寸計算・座標付きで検出する', async () => {
+    const bytes = createScaledAndCompoundGlyphPdf();
+    const gravure = BUILT_IN_PROFILES.find((p) => p.printMethod === 'gravure')!;
+    const result = await inspectDocument({
+      fileName: 'scaled-compound.pdf',
+      bytes,
+      ruleConfig: gravure.rules,
+    });
+
+    // 1. cm 0.5倍 × 0.20mm = 実寸 0.10mm ストローク
+    const scaledStroke = result.issues.find(
+      (i) => i.ruleId === 'hairline-stroke' && i.measuredValue?.includes('0.10 mm'),
+    );
+    expect(scaledStroke).toBeDefined();
+    expect(scaledStroke?.bboxPt).toBeDefined();
+    expect(scaledStroke!.bboxPt!.x0).toBeGreaterThan(mmToPt(18));
+    expect(scaledStroke!.bboxPt!.x1).toBeLessThan(mmToPt(42));
+
+    // 2. 中抜き複合パス（「口」文字、画線幅 0.10mm < グラビア基準 0.15mm）
+    const compoundGlyph = result.issues.find((i) => i.ruleId === 'outlined-thin-path');
+    expect(compoundGlyph).toBeDefined();
+    expect(compoundGlyph?.bboxPt).toBeDefined();
+    expect(compoundGlyph!.bboxPt!.x0).toBeGreaterThan(mmToPt(48));
+    expect(compoundGlyph!.bboxPt!.x1).toBeLessThan(mmToPt(53));
   });
 });

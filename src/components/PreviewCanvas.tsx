@@ -39,7 +39,7 @@ interface PreviewCanvasProps {
   visiblePlateIds: ReadonlySet<string>;
   whiteDisplayMode: WhiteDisplayMode;
   displayMode: DisplayOverlayMode;
-  halftonePlateFilter: string;
+  halftonePlateFilter: string | null;
   pageIssues: PreflightIssue[];
   selectedIssue: PreflightIssue | null;
   focusRequestSeq: number;
@@ -105,7 +105,7 @@ export function PreviewCanvas({
   const [isDragOver, setIsDragOver] = useState(false);
   const [showTrimBox, setShowTrimBox] = useState(true);
   const [showBleedBox, setShowBleedBox] = useState(true);
-  const [showIssueMarkers, setShowIssueMarkers] = useState(true);
+  const [showIssueMarkers, setShowIssueMarkers] = useState(false);
   const [eyedropper, setEyedropper] = useState<{
     sample: EyedropperSample;
     xMm: number;
@@ -195,7 +195,7 @@ export function PreviewCanvas({
       return {
         width: separations.width,
         height: separations.height,
-        rgba: buildTacHeatmapRgba(separations, plates, pageGeometry, ruleConfig),
+        rgba: buildTacHeatmapRgba(separations, pageGeometry, plates, ruleConfig),
       };
     }
     if (displayMode === 'halftone-anomalies') {
@@ -204,10 +204,10 @@ export function PreviewCanvas({
         height: separations.height,
         rgba: buildHalftoneOverlayRgba(
           separations,
-          plates,
           pageGeometry,
+          plates,
           ruleConfig,
-          halftonePlateFilter === 'all' ? undefined : halftonePlateFilter,
+          halftonePlateFilter,
         ),
       };
     }
@@ -638,38 +638,39 @@ export function PreviewCanvas({
                 />
               )}
 
-              {/* 指摘箇所ハイライト */}
-              {(showIssueMarkers || displayMode === 'issues-only') &&
-                pageIssues.map((issue) => {
-                  if (!issue.bboxPt) return null;
-                  const isSelected = selectedIssue?.id === issue.id;
-                  const x = issue.bboxPt.x0 * ptToPxX;
-                  const y = issue.bboxPt.y0 * ptToPxY;
-                  const w = Math.max(8 / viewport.scale, (issue.bboxPt.x1 - issue.bboxPt.x0) * ptToPxX);
-                  const h = Math.max(8 / viewport.scale, (issue.bboxPt.y1 - issue.bboxPt.y0) * ptToPxY);
-                  const strokeColor = issue.severity === 'error' ? '#f43f5e' : '#f59e0b';
-                  const fillColor =
-                    issue.severity === 'error'
-                      ? isSelected
-                        ? 'rgba(244, 63, 94, 0.25)'
-                        : 'rgba(244, 63, 94, 0.08)'
-                      : isSelected
-                        ? 'rgba(245, 158, 11, 0.25)'
-                        : 'rgba(245, 158, 11, 0.08)';
+              {/* 指摘箇所ハイライト: 通常モードでは選択中のみ、マーカーモード／トグル ON 時は全指摘を表示 */}
+              {pageIssues.map((issue) => {
+                if (!issue.bboxPt) return null;
+                const isSelected = selectedIssue?.id === issue.id;
+                const showAll = showIssueMarkers || displayMode === 'issues-only';
+                if (!showAll && !isSelected) return null;
+                const x = issue.bboxPt.x0 * ptToPxX;
+                const y = issue.bboxPt.y0 * ptToPxY;
+                const w = Math.max(8 / viewport.scale, (issue.bboxPt.x1 - issue.bboxPt.x0) * ptToPxX);
+                const h = Math.max(8 / viewport.scale, (issue.bboxPt.y1 - issue.bboxPt.y0) * ptToPxY);
+                const strokeColor = issue.severity === 'error' ? '#f43f5e' : '#f59e0b';
+                const fillColor =
+                  issue.severity === 'error'
+                    ? isSelected
+                      ? 'rgba(244, 63, 94, 0.28)'
+                      : 'rgba(244, 63, 94, 0.12)'
+                    : isSelected
+                      ? 'rgba(245, 158, 11, 0.28)'
+                      : 'rgba(245, 158, 11, 0.12)';
 
-                  return (
-                    <rect
-                      key={issue.id}
-                      x={x}
-                      y={y}
-                      width={w}
-                      height={h}
-                      fill={fillColor}
-                      stroke={strokeColor}
-                      strokeWidth={(isSelected ? 3 : 1.5) / viewport.scale}
-                    />
-                  );
-                })}
+                return (
+                  <rect
+                    key={issue.id}
+                    x={x}
+                    y={y}
+                    width={w}
+                    height={h}
+                    fill={fillColor}
+                    stroke={strokeColor}
+                    strokeWidth={(isSelected ? 3 : 1.5) / viewport.scale}
+                  />
+                );
+              })}
             </svg>
           </div>
         )}
